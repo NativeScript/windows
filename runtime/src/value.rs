@@ -383,6 +383,43 @@ fn hstring_from_v8_string(scope: &mut v8::PinScope<'_, '_>, s: v8::Local<v8::Str
     HSTRING::from_wide(&buf)
 }
 
+/// A fast-pass HSTRING (`WindowsCreateStringReference`) over a UTF-16 copy of a JS string, for
+/// an in-param: valid while this value stays where it is, which callers keep for the call.
+#[cfg(feature = "classic")]
+#[derive(Default)]
+pub struct StringRef {
+    header: windows::Win32::System::WinRT::HSTRING_HEADER,
+    text: smallvec::SmallVec<[u16; 64]>,
+}
+
+#[cfg(feature = "classic")]
+impl StringRef {
+    /// The raw HSTRING handle (null for an empty string); never released.
+    pub fn reference(&mut self, scope: &mut v8::PinScope<'_, '_>, s: v8::Local<v8::String>) -> *mut c_void {
+        let len = s.length();
+        if len == 0 {
+            return std::ptr::null_mut();
+        }
+        self.text.resize(len + 1, 0);
+        s.write_v2(scope, 0, &mut self.text[..len], v8::WriteFlags::empty());
+        self.text[len] = 0;
+        let mut handle = std::mem::MaybeUninit::<HSTRING>::zeroed();
+        let made = unsafe {
+            windows::Win32::System::WinRT::WindowsCreateStringReference(
+                windows_core::PCWSTR(self.text.as_ptr()),
+                len as u32,
+                &mut self.header,
+                handle.as_mut_ptr(),
+            )
+        };
+        if made.is_err() {
+            return std::ptr::null_mut();
+        }
+        // The HSTRING wrapper would delete the handle on drop; a reference needs none.
+        unsafe { handle.as_ptr().cast::<*mut c_void>().read() }
+    }
+}
+
 /// As `hstring_from_v8_string`, but coerces a non-string JS value via ToString first (matching
 /// `Value::to_rust_string_lossy`'s behavior). Empty HSTRING if coercion fails.
 #[cfg(feature = "classic")]

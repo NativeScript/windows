@@ -974,6 +974,10 @@ impl MethodCall {
 
         let mut buffer_args = Vec::new();
         let mut reference_arrays = Vec::new();
+        // In-param strings pass as fast-pass references to a copy on the stack: no heap
+        // HSTRING per call. Reserved up front so no entry moves while the call holds its handle.
+        let string_count = self.si.parse_parameter_types.iter().filter(|t| matches!(t, NativeType::String)).count();
+        let mut string_refs: SmallVec<[crate::value::StringRef; 4]> = SmallVec::with_capacity(string_count);
         for (i, native_type) in self.si.parse_parameter_types.iter().enumerate() {
             let parameter = &self.si.parameters[i];
             // Use the pre-computed signature string (cached at construction time) to avoid
@@ -1047,6 +1051,17 @@ impl MethodCall {
             }
 
             let value = args.get(i as i32);
+
+            if matches!(native_type, NativeType::String) && string_refs.len() < string_refs.capacity() {
+                if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+                    string_refs.push(crate::value::StringRef::default());
+                    let handle = string_refs.last_mut().unwrap().reference(scope, text);
+                    self.argument_buf.push(NativeValue { pointer: handle });
+                    // A reference owns nothing, so the release pass skips it.
+                    self.argument_parse_types.push(None);
+                    continue;
+                }
+            }
 
             let value = match *native_type {
                 NativeType::Void => return (call_failure(), std::ptr::null_mut(), Vec::new()),
