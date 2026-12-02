@@ -217,6 +217,33 @@ pub fn napi_parse_f64(arg: &JsUnknown) -> Result<NativeValue, AnyError> {
     Ok(NativeValue { f64_value: f })
 }
 
+/// A string in-param as a fast-pass reference over `slot`: napi writes the UTF-16 straight into
+/// it, with no `Vec` and no heap HSTRING. `slot` must stay put for the call.
+pub fn napi_string_reference(
+    env: &Env,
+    arg: &JsUnknown,
+    slot: &mut crate::value::StringRef,
+) -> Result<NativeValue, AnyError> {
+    if value_type(arg)? != ValueType::String {
+        return Err(type_error("Invalid FFI String type, expected String"));
+    }
+    let (raw_env, raw_value) = (env.raw(), unsafe { arg.raw() });
+    let mut len = 0usize;
+    let st = unsafe { sys::napi_get_value_string_utf16(raw_env, raw_value, std::ptr::null_mut(), 0, &mut len) };
+    if st != sys::Status::napi_ok {
+        return Err(type_error("Invalid FFI String type, expected String"));
+    }
+    let buffer = slot.buffer(len);
+    let mut written = 0usize;
+    let st = unsafe {
+        sys::napi_get_value_string_utf16(raw_env, raw_value, buffer.as_mut_ptr(), buffer.len(), &mut written)
+    };
+    if st != sys::Status::napi_ok {
+        return Err(type_error("Invalid FFI String type, expected String"));
+    }
+    Ok(NativeValue { pointer: slot.handle(written) })
+}
+
 #[inline]
 pub fn napi_parse_string(arg: &JsUnknown) -> Result<NativeValue, AnyError> {
     // `v8::String::try_from` requires an actual string (no ToString coercion). The rusty_v8
