@@ -371,6 +371,30 @@ pub(crate) struct PreparedCall {
 }
 
 impl MethodCall {
+    pub(crate) fn raw_interface(&self) -> *mut c_void {
+        self.interface.as_raw()
+    }
+
+    pub(crate) fn vtable_func(&self) -> *mut c_void {
+        self.func
+    }
+
+    pub(crate) fn init_failed(&self) -> bool {
+        self.init_error.is_some()
+    }
+}
+
+impl PreparedCall {
+    pub(crate) fn raw_interface(&self) -> *mut c_void {
+        self.interface.as_raw()
+    }
+
+    pub(crate) fn func(&self) -> *mut c_void {
+        self.func
+    }
+}
+
+impl MethodCall {
     /// Static info for a method already seen on this thread, if any.
     fn cached_static_info(
         method: &MethodDeclaration,

@@ -345,7 +345,7 @@ impl Prepared {
 // x64: a variadic call puts floats at positions 1 to 3 in both the integer and XMM register,
 // so one type fits any callee; position 0 is fixed and needs two variants.
 #[cfg(target_arch = "x86_64")]
-unsafe fn call_registers(address: usize, args: &[Kind], words: &[u64], float_ret: bool) -> u64 {
+pub(crate) unsafe fn call_registers(address: usize, args: &[Kind], words: &[u64], float_ret: bool) -> u64 {
     type IntInt = unsafe extern "C" fn(i64, ...) -> i64;
     type IntFloat = unsafe extern "C" fn(i64, ...) -> f64;
     type FloatInt = unsafe extern "C" fn(f64, ...) -> i64;
@@ -381,7 +381,7 @@ unsafe fn call_registers(address: usize, args: &[Kind], words: &[u64], float_ret
 
 // arm64: X0-X7 and D0-D7 are separate, so one type taking both covers every signature.
 #[cfg(target_arch = "aarch64")]
-unsafe fn call_registers(address: usize, args: &[Kind], words: &[u64], float_ret: bool) -> u64 {
+pub(crate) unsafe fn call_registers(address: usize, args: &[Kind], words: &[u64], float_ret: bool) -> u64 {
     type IntFn = unsafe extern "C" fn(
         i64,
         i64,
