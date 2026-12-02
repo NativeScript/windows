@@ -67,6 +67,8 @@ pub(crate) mod win32_callback;
 #[cfg(feature = "classic")]
 pub(crate) mod win32_fast;
 #[cfg(feature = "classic")]
+pub(crate) mod winrt_fast;
+#[cfg(feature = "classic")]
 pub(crate) mod win32_known_fns;
 mod websocket;
 mod winhttp;
@@ -1426,6 +1428,9 @@ pub(crate) struct DeclarationFFI {
     pub(crate) prepared_method: std::cell::OnceCell<crate::method_call::PreparedCall>,
     #[cfg(feature = "classic")]
     pub(crate) prepared_property: std::cell::OnceCell<crate::property_call::PreparedProperty>,
+    /// Method callbacks with a simple signature: the V8 fast API overload's plan.
+    #[cfg(feature = "classic")]
+    pub(crate) fast: Option<std::rc::Rc<crate::winrt_fast::FastMethod>>,
 }
 
 unsafe impl Sync for DeclarationFFI {}
@@ -1444,6 +1449,7 @@ impl DeclarationFFI {
             qi: crate::method_call::QiCache::new(),
             prepared_method: std::cell::OnceCell::new(),
             prepared_property: std::cell::OnceCell::new(),
+            fast: None,
         }
     }
 
@@ -1461,6 +1467,7 @@ impl DeclarationFFI {
             qi: crate::method_call::QiCache::new(),
             prepared_method: std::cell::OnceCell::new(),
             prepared_property: std::cell::OnceCell::new(),
+            fast: None,
         }
     }
 
@@ -4317,7 +4324,7 @@ fn create_ns_ctor_instance_object<'a>(
 
                     let name = v8::String::new(scope, method_name.as_str());
 
-                    let declaration = DeclarationFFI::new_with_instance(
+                    let mut declaration = DeclarationFFI::new_with_instance(
                         Arc::new(RwLock::new(method.clone())),
                         if is_static {
                             factory.clone()
@@ -4325,6 +4332,10 @@ fn create_ns_ctor_instance_object<'a>(
                             instance.clone()
                         },
                     );
+                    // Optimized callers of a simple signature skip the generic marshalling.
+                    let fast = crate::winrt_fast::plan(method, !is_static);
+                    let cfn = fast.as_ref().map(|f| crate::winrt_fast::cfunction(f));
+                    declaration.fast = fast.map(std::rc::Rc::new);
 
                     let declaration = Box::into_raw(Box::new(declaration));
 
@@ -4409,9 +4420,11 @@ fn create_ns_ctor_instance_object<'a>(
                         retval.set(v);
                     }
 
-                    let func = FunctionTemplate::builder_raw(callback)
-                        .data(ext.into())
-                        .build(scope);
+                    let builder = FunctionTemplate::builder_raw(callback).data(ext.into());
+                    let func = match cfn {
+                        Some(cfn) => builder.build_fast(scope, &[cfn]),
+                        None => builder.build(scope),
+                    };
 
                     if is_static {
                         tmpl.set_with_attr(
@@ -7049,8 +7062,17 @@ fn create_ns_ctor_object<'a>(
                 .collect();
 
             let func = if let [dec] = decs.as_slice() {
+                // Optimized callers of a simple signature skip the generic marshalling.
+                let fast = {
+                    let lock = unsafe { &**dec }.read();
+                    lock.as_any()
+                        .downcast_ref::<MethodDeclaration>()
+                        .and_then(|method| crate::winrt_fast::plan(method, false))
+                };
+                let cfn = fast.as_ref().map(|f| crate::winrt_fast::cfunction(f));
+                unsafe { (**dec).fast = fast.map(std::rc::Rc::new) };
                 let ext = v8::External::new(scope, *dec as _);
-                v8::FunctionTemplate::builder(
+                let builder = v8::FunctionTemplate::builder(
                     |scope: &mut v8::PinScope<'_, '_>,
                      args: v8::FunctionCallbackArguments,
                      mut retval: v8::ReturnValue| {
@@ -7059,8 +7081,11 @@ fn create_ns_ctor_object<'a>(
                         call_static_method(scope, &args, &mut retval, dec);
                     },
                 )
-                .data(ext.into())
-                .build(scope)
+                .data(ext.into());
+                match cfn {
+                    Some(cfn) => builder.build_fast(scope, &[cfn]),
+                    None => builder.build(scope),
+                }
             } else {
                 let ext = v8::External::new(scope, Box::into_raw(Box::new(decs)) as _);
                 v8::FunctionTemplate::builder(
