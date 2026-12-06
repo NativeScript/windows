@@ -19,6 +19,9 @@ default = []
 # V8 as a drop-in replacement for the classic runtime. Selected by `build.ps1 -Engine v8`.
 # All deps are already unconditional, so this only toggles the abi/host modules on.
 host_dll = []
+# Always run V8 with --jitless (Xbox). Without it, jitless is still picked automatically when the
+# process cannot make memory executable.
+jitless = ["runtime/jitless"]
 
 [dependencies]
 napi = { version = "2", default-features = false, features = ["napi8"] }

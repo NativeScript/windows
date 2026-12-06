@@ -58,6 +58,7 @@ features = [
     "Win32_System_WinRT",
     "Win32_System_WindowsProgramming",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
@@ -84,6 +85,12 @@ napi_engine = ["dep:napi"]
 # ES modules for napi engines without a native module loader (QuickJS, Hermes, JSC): modules are
 # transformed to async functions and run by a JS module runner (napi_engine::module_runner).
 module_runner = ["napi_engine", "dep:oxc", "dep:oxc_transformer_plugins"]
+# Always run V8 with --jitless (Xbox and other no-dynamic-code targets). Without it the runtime
+# still switches to jitless when the process cannot make memory executable (see jit_policy.rs).
+jitless = []
+# The engine's Node-API already defines Node's buffer functions (napi_create_buffer, …), so
+# node_api.rs leaves them out (the QuickJS shim).
+engine_node_buffers = []
 
 [dev-dependencies]
 criterion = "0.5"
