@@ -1,7 +1,8 @@
-//! The Node-specific half of Node-API (`node_api.h`) for native addons on the classic engine.
+//! The Node-specific half of Node-API (`node_api.h`) for native addons.
 //!
 //! The engine half (`js_native_api.h`: values, objects, references, wrapping, …) comes from the
-//! V8 shim in `napi-v8-shim`. What Node itself provides on top -- threadsafe functions, async
+//! engine: the V8 shim in `napi-v8-shim` on the classic engine, the engine's own Node-API on the
+//! napi engines (QuickJS, Hermes, …), which implement only that half. What Node itself provides on top -- threadsafe functions, async
 //! work, env cleanup hooks, buffers, callback scopes, `napi_module_register` -- is implemented here
 //! and exported from `nativescript.dll`, so an addon built for Node (napi-rs, node-addon-api, …)
 //! resolves every symbol it imports.
@@ -12,6 +13,10 @@
 //! `runtime_pump_timers` drains the UI thread's too, so a host without a dispatcher still makes
 //! progress. Each job runs in its own V8 scope and ends with a microtask checkpoint, like a timer
 //! task.
+//!
+//! On a napi engine there is one JS thread and no workers. A job runs directly (the engine's
+//! Node-API manages its own scopes), and its microtasks drain at the end of the next
+//! `runtime_pump_timers`, which calls [`drain`] first.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -21,7 +26,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+#[cfg(feature = "classic")]
 use crate::DELEGATE_ISOLATE_PTR;
+
+#[cfg(feature = "classic")]
+type AddonInit = napi_v8_shim::AddonInit;
+#[cfg(not(feature = "classic"))]
+type AddonInit = unsafe extern "C" fn(napi_env, napi_value) -> napi_value;
 
 #[allow(non_camel_case_types)]
 pub type napi_env = *mut c_void;
@@ -147,8 +158,21 @@ fn with_queues<R>(f: impl FnOnce(&mut HashMap<usize, Queue>) -> R) -> R {
 }
 
 /// The isolate of this thread's runtime: what an env made here belongs to.
+#[cfg(feature = "classic")]
 fn current_owner() -> usize {
     DELEGATE_ISOLATE_PTR.with(|c| c.get()) as usize
+}
+
+thread_local! {
+    /// Napi engines: set on the JS thread once it loads an addon ([`register_env`]).
+    #[cfg(not(feature = "classic"))]
+    static JS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Napi engines have a single JS thread: every env belongs to it.
+#[cfg(not(feature = "classic"))]
+fn current_owner() -> usize {
+    usize::from(JS_THREAD.with(Cell::get))
 }
 
 fn push(owner: usize, job: Job) {
@@ -169,6 +193,7 @@ fn wake_owner(owner: usize) {
     let drain = || {
         let _ = std::panic::catch_unwind(drain);
     };
+    #[cfg(feature = "classic")]
     if crate::worker_threads::is_worker_isolate(owner) {
         if !crate::worker_threads::post_to_worker(owner, drain) {
             // The worker is gone, and its env with it.
@@ -212,17 +237,31 @@ pub fn drain() {
 
 thread_local! {
     /// Envs created for native addons on this (the JS) thread.
+    #[cfg(feature = "classic")]
     static ENVS: RefCell<Vec<napi_env>> = const { RefCell::new(Vec::new()) };
     /// `napi_open_callback_scope` depth; microtasks run when the outermost scope closes.
     static CALLBACK_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
+#[cfg(feature = "classic")]
 pub(crate) fn register_env(env: napi_env) {
     // A new runtime on this thread loads addons again.
     SHUT_DOWN.store(false, Ordering::Release);
     ENVS.with(|e| e.borrow_mut().push(env));
 }
 
+/// Napi engines: the env is the engine's own, so this only marks the JS thread.
+#[cfg(not(feature = "classic"))]
+pub(crate) fn register_env(_env: napi_env) {
+    SHUT_DOWN.store(false, Ordering::Release);
+    JS_THREAD.with(|t| t.set(true));
+}
+
+/// The engine's Node-API runs its own finalizers.
+#[cfg(not(feature = "classic"))]
+fn drain_finalizers() {}
+
+#[cfg(feature = "classic")]
 fn drain_finalizers() {
     let envs: Vec<napi_env> = ENVS.with(|e| e.borrow().clone());
     for env in envs {
@@ -233,6 +272,7 @@ fn drain_finalizers() {
 }
 
 /// Tears down every addon env (runs cleanup hooks first, LIFO, as Node does at exit).
+#[cfg(feature = "classic")]
 pub fn teardown() {
     let envs: Vec<napi_env> = ENVS.with(|e| std::mem::take(&mut *e.borrow_mut()));
     if envs.is_empty() {
@@ -249,6 +289,7 @@ pub fn teardown() {
 }
 
 /// A worker's [`teardown`], before its isolate goes: the other runtimes keep theirs.
+#[cfg(feature = "classic")]
 pub(crate) fn teardown_thread() {
     let envs: Vec<napi_env> = ENVS.with(|e| std::mem::take(&mut *e.borrow_mut()));
     drain();
@@ -261,6 +302,7 @@ pub(crate) fn teardown_thread() {
 
 /// Runs `f` with the main context entered, reports an exception it leaves pending, and ends with a
 /// microtask checkpoint (deferred when inside a XAML callout).
+#[cfg(feature = "classic")]
 fn in_js_scope(f: impl FnOnce()) {
     let isolate_ptr = DELEGATE_ISOLATE_PTR.with(|c| c.get());
     if isolate_ptr.is_null() {
@@ -289,6 +331,12 @@ fn in_js_scope(f: impl FnOnce()) {
     if !crate::defer_microtask_drain() {
         tc.perform_microtask_checkpoint();
     }
+}
+
+/// Napi engines: callbacks report their own pending exceptions, and the pump drains microtasks.
+#[cfg(not(feature = "classic"))]
+fn in_js_scope(f: impl FnOnce()) {
+    f();
 }
 
 /// Reports an exception a callback left pending on `env` (outside `in_js_scope`'s TryCatch).
@@ -802,6 +850,7 @@ pub unsafe extern "C" fn napi_remove_async_cleanup_hook(remove_handle: *mut c_vo
     NAPI_OK
 }
 
+#[cfg_attr(not(feature = "classic"), allow(dead_code))]
 fn run_cleanup_hooks(env: napi_env) {
     let hooks = with_hooks(|hooks| hooks.remove(&(env as usize))).unwrap_or_default();
     for hook in hooks.into_iter().rev() {
@@ -819,6 +868,7 @@ fn run_cleanup_hooks(env: napi_env) {
 // ---------------------------------------------------------------------------------------------
 // Buffers (Node's Buffer is a Uint8Array).
 
+#[cfg(not(feature = "engine_node_buffers"))]
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_buffer(env: napi_env, size: usize, data: *mut *mut c_void, result: *mut napi_value) -> napi_status {
     let mut buffer = ptr::null_mut();
@@ -829,6 +879,7 @@ pub unsafe extern "C" fn napi_create_buffer(env: napi_env, size: usize, data: *m
     napi_create_typedarray(env, UINT8_ARRAY, size, buffer, 0, result)
 }
 
+#[cfg(not(feature = "engine_node_buffers"))]
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_buffer_copy(
     env: napi_env,
@@ -851,6 +902,7 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
     NAPI_OK
 }
 
+#[cfg(not(feature = "engine_node_buffers"))]
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_external_buffer(
     env: napi_env,
@@ -879,6 +931,7 @@ pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
     napi_create_typedarray(env, UINT8_ARRAY, byte_length, arraybuffer, byte_offset, result)
 }
 
+#[cfg(not(feature = "engine_node_buffers"))]
 fn element_size(kind: i32) -> usize {
     match kind {
         0..=2 => 1,
@@ -888,6 +941,7 @@ fn element_size(kind: i32) -> usize {
     }
 }
 
+#[cfg(not(feature = "engine_node_buffers"))]
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_buffer_info(env: napi_env, value: napi_value, data: *mut *mut c_void, length: *mut usize) -> napi_status {
     let mut is_typed = false;
@@ -917,6 +971,7 @@ pub unsafe extern "C" fn napi_get_buffer_info(env: napi_env, value: napi_value, 
     NAPI_OK
 }
 
+#[cfg(not(feature = "engine_node_buffers"))]
 #[no_mangle]
 pub unsafe extern "C" fn napi_is_buffer(env: napi_env, value: napi_value, result: *mut bool) -> napi_status {
     if result.is_null() {
@@ -935,6 +990,10 @@ pub unsafe extern "C" fn napi_is_buffer(env: napi_env, value: napi_value, result
 // ---------------------------------------------------------------------------------------------
 // Callbacks, async context, versions, errors, legacy registration.
 
+#[cfg(not(feature = "classic"))]
+fn microtask_checkpoint() {}
+
+#[cfg(feature = "classic")]
 fn microtask_checkpoint() {
     let isolate_ptr = DELEGATE_ISOLATE_PTR.with(|c| c.get());
     if isolate_ptr.is_null() || crate::defer_microtask_drain() {
@@ -1099,7 +1158,7 @@ pub struct NapiModule {
     pub nm_version: i32,
     pub nm_flags: u32,
     pub nm_filename: *const c_char,
-    pub nm_register_func: Option<napi_v8_shim::AddonInit>,
+    pub nm_register_func: Option<AddonInit>,
     pub nm_modname: *const c_char,
     pub nm_priv: *mut c_void,
     pub reserved: [*mut c_void; 4],
@@ -1112,7 +1171,7 @@ pub unsafe extern "C" fn napi_module_register(module: *mut NapiModule) {
     *LEGACY_MODULE.lock().unwrap() = module as usize;
 }
 
-pub(crate) fn take_legacy_module() -> Option<napi_v8_shim::AddonInit> {
+pub(crate) fn take_legacy_module() -> Option<AddonInit> {
     let module = std::mem::take(&mut *LEGACY_MODULE.lock().unwrap());
     (module != 0).then(|| unsafe { (*(module as *const NapiModule)).nm_register_func }).flatten()
 }

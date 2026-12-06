@@ -154,5 +154,133 @@ pub fn install_module_natives(env: &Env, app_root: &str) -> napi::Result<()> {
         })?;
     global.set_named_property("__nsResolveModulePath", resolve_module_path)?;
 
+    let load_native_addon =
+        env.create_function_from_closure("__nsLoadNativeAddon", |ctx: CallContext| {
+            let specifier = arg_string(&ctx, 0)?.unwrap_or_default();
+            let caller = arg_string(&ctx, 1)?.unwrap_or_default();
+            let app_root = arg_string(&ctx, 2)?.unwrap_or_default();
+            let value = native_addon::load(ctx.env, &specifier, &caller, &app_root)?;
+            Ok(unsafe { JsUnknown::from_raw_unchecked(ctx.env.raw(), value) })
+        })?;
+    global.set_named_property("__nsLoadNativeAddon", load_native_addon)?;
+
     Ok(())
+}
+
+/// Node-API addons: `require('system_lib://x.node')` (the form NativeScript plugins use) and
+/// `require('./x.node')`, as the classic runtime's `native_addons` loads them. The engine has one
+/// `napi_env`, and an addon initialises against it: napi-rs addons look `napi_*` up in the host
+/// executable, so the host has to export them (the Xbox host forwards them to this DLL). The Node
+/// half (threadsafe functions, async work, buffers, …) is `crate::node_api`. Each addon is
+/// initialised once.
+mod native_addon {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    use napi::{sys, Env};
+    use windows::core::{PCSTR, PCWSTR};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
+
+    const SYSTEM_LIB: &str = "system_lib://";
+
+    thread_local! {
+        /// Loaded addons: lowercased canonical path → a strong reference to the exports.
+        static ADDONS: RefCell<Vec<(String, sys::napi_ref)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Where `system_lib://name` looks, in order: next to the host executable (where the app's
+    /// native libraries are deployed), then the app root.
+    fn resolve(specifier: &str, caller_file: &str, app_root: &str) -> Option<PathBuf> {
+        let candidates: Vec<PathBuf> = if let Some(name) = specifier.strip_prefix(SYSTEM_LIB) {
+            let mut dirs = Vec::new();
+            if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+                dirs.push(dir);
+            }
+            if !app_root.is_empty() {
+                dirs.push(PathBuf::from(app_root));
+            }
+            dirs.into_iter().map(|d| d.join(name)).collect()
+        } else {
+            let path = crate::normalize_js_path(specifier);
+            if path.is_absolute() {
+                vec![path]
+            } else {
+                let base = Path::new(caller_file)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(app_root));
+                vec![base.join(path)]
+            }
+        };
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    fn pending() -> napi::Error {
+        napi::Error::new(napi::Status::PendingException, String::new())
+    }
+
+    pub fn load(env: &Env, specifier: &str, caller: &str, app_root: &str) -> napi::Result<sys::napi_value> {
+        let Some(path) = resolve(specifier, caller, app_root) else {
+            return Err(napi::Error::from_reason(format!("Cannot find native module: {specifier}")));
+        };
+        let path = path.canonicalize().unwrap_or(path);
+        let key = path.to_string_lossy().to_lowercase();
+        let raw = env.raw();
+
+        if let Some(r) = ADDONS.with(|a| a.borrow().iter().find(|(k, _)| *k == key).map(|(_, r)| *r)) {
+            let mut value = std::ptr::null_mut();
+            if unsafe { sys::napi_get_reference_value(raw, r, &mut value) } == sys::Status::napi_ok {
+                return Ok(value);
+            }
+        }
+
+        let display = path.display().to_string();
+        crate::node_api::register_env(raw as _);
+        // A static-constructor `napi_module_register` call happens inside LoadLibrary.
+        let _ = crate::node_api::take_legacy_module();
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let module = unsafe {
+            LoadLibraryExW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        .map_err(|e| napi::Error::from_reason(format!("Failed to load native module {display}: {e}")))?;
+        type Init = unsafe extern "C" fn(sys::napi_env, sys::napi_value) -> sys::napi_value;
+        let init: Init = match unsafe { GetProcAddress(module, PCSTR(c"napi_register_module_v1".as_ptr() as *const u8)) } {
+            Some(f) => unsafe { std::mem::transmute(f) },
+            None => match crate::node_api::take_legacy_module() {
+                Some(f) => unsafe { std::mem::transmute(f) },
+                None => {
+                    return Err(napi::Error::from_reason(format!(
+                        "{display} is not a Node-API module (no napi_register_module_v1)"
+                    )))
+                }
+            },
+        };
+        crate::node_api::set_module_file_name(raw as _, &format!("file:///{}", display.replace('\\', "/")));
+
+        let mut exports = std::ptr::null_mut();
+        if unsafe { sys::napi_create_object(raw, &mut exports) } != sys::Status::napi_ok {
+            return Err(napi::Error::from_reason("napi_create_object failed"));
+        }
+        let result = unsafe { init(raw, exports) };
+        let mut throwing = false;
+        unsafe { sys::napi_is_exception_pending(raw, &mut throwing) };
+        if throwing {
+            return Err(pending());
+        }
+        let exports = if result.is_null() { exports } else { result };
+
+        let mut r = std::ptr::null_mut();
+        if unsafe { sys::napi_create_reference(raw, exports, 1, &mut r) } == sys::Status::napi_ok {
+            ADDONS.with(|a| a.borrow_mut().push((key, r)));
+        }
+        Ok(exports)
+    }
 }

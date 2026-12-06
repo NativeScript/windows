@@ -25,6 +25,8 @@ use crate::napi_engine::timers;
 
 thread_local! {
     static KEEP_ALIVE: Cell<i64> = const { Cell::new(0) };
+    /// `__nsRequestFrame()` was called: run the prelude's animation-frame callbacks at the next pump.
+    static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn retain() {
@@ -39,6 +41,11 @@ pub(crate) fn release() {
 /// Node these are never consulted because nswinrt.js manages its own pump lifecycle).
 pub fn install_loop_natives(env: &Env) -> napi::Result<()> {
     let mut global = env.get_global()?;
+    let request_frame = env.create_function_from_closure("__nsRequestFrame", |_ctx| {
+        FRAME_REQUESTED.with(|r| r.set(true));
+        Ok(())
+    })?;
+    global.set_named_property("__nsRequestFrame", request_frame)?;
     let present = matches!(
         global
             .get_named_property::<JsUnknown>("__nsLoopRetain")
@@ -76,6 +83,8 @@ pub fn pump_once_from_host<F: FnMut()>(env: &Env, drain_microtasks: &mut F) {
 }
 
 fn pump_iteration<F: FnMut()>(env: &Env, drain_microtasks: &mut F, pump_messages: bool) {
+    // Native addons' threadsafe-function calls and async-work completions (node_api's job queue).
+    crate::node_api::drain();
     drain_microtasks();
     if pump_messages {
         crate::pump_messages();
@@ -89,6 +98,23 @@ fn pump_iteration<F: FnMut()>(env: &Env, drain_microtasks: &mut F, pump_messages
     // fire now; ones they queue themselves wait for the next iteration.
     timers::run_due_immediates(env);
     drain_microtasks();
+    run_animation_frames(env);
+    drain_microtasks();
+}
+
+/// `requestAnimationFrame` (the prelude queues the callbacks): as in the classic runtime
+/// (`animation_frames.rs`), they run once per host pump, which a XAML host drives once per
+/// compositor frame. Callbacks requested during a frame run in the next.
+fn run_animation_frames(env: &Env) {
+    if !FRAME_REQUESTED.with(|r| r.replace(false)) {
+        return;
+    }
+    let run = env
+        .get_global()
+        .and_then(|g| g.get_named_property::<napi::JsFunction>("__nsRunAnimationFrames"));
+    if let Ok(run) = run {
+        let _ = run.call_without_args(None);
+    }
 }
 
 /// True when the loop has no more work: no registered timers and a zero keep-alive count.

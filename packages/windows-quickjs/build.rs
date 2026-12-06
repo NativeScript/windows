@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 
 fn main() {
+    xbox_delay_loads();
+    export_shim_buffers();
     // napi-android's quickjs-ng fork (source_ng) — carries the extra APIs the node_api shim
     // needs (JS_WeakRef_Deref, JS_NewString16, JS_IsArrayBuffer2). Matched pair with the shim.
     let vendor = PathBuf::from("vendor/quickjs-ng-ns");
@@ -97,5 +99,36 @@ fn main() {
         println!("cargo:rerun-if-changed=vendor/napi/quickjs/quickjs-api.c");
         println!("cargo:rerun-if-changed=vendor/napi/quickjs/jsr.cpp");
         println!("cargo:rerun-if-changed=vendor/napi/common/js_native_api_types.h");
+    }
+}
+
+/// The shim defines Node's buffer functions without NAPI_EXTERN, so they aren't exported; addons
+/// look them up in the DLL (through the host's forwarders), and the runtime's node_api.rs leaves
+/// them to the shim (`engine_node_buffers`).
+fn export_shim_buffers() {
+    if std::env::var_os("CARGO_FEATURE_NAPI_SHIM").is_some()
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        for name in [
+            "napi_create_buffer",
+            "napi_create_buffer_copy",
+            "napi_create_external_buffer",
+            "napi_get_buffer_info",
+            "napi_is_buffer",
+        ] {
+            println!("cargo:rustc-link-arg-cdylib=/EXPORT:{name}");
+        }
+    }
+}
+
+/// Xbox builds (`xbox` feature, @nativescript/xbox-*): delay-load the desktop-only DLLs the
+/// runtime imports from, which exist on Xbox but lack some exports. See nativescript/build.rs.
+fn xbox_delay_loads() {
+    let xbox = std::env::var_os("CARGO_FEATURE_XBOX").is_some();
+    if xbox && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        for dll in ["user32.dll", "dwmapi.dll", "dbghelp.dll"] {
+            println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:{dll}");
+        }
+        println!("cargo:rustc-link-arg-cdylib=delayimp.lib");
     }
 }

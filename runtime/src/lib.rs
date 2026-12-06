@@ -23,6 +23,7 @@ mod hmr_support;
 pub mod inspector;
 #[cfg(feature = "classic")]
 mod interop;
+pub mod jit_policy;
 mod js_observable_vector;
 #[cfg(feature = "classic")]
 mod livesync;
@@ -37,7 +38,7 @@ pub mod napi_engine;
 pub mod animation_frames;
 #[cfg(feature = "classic")]
 mod native_addons;
-#[cfg(feature = "classic")]
+#[cfg(any(feature = "classic", feature = "napi_engine"))]
 pub mod node_api;
 #[cfg(feature = "classic")]
 mod ns_proxy;
@@ -8756,6 +8757,10 @@ impl Runtime {
             // Extra V8 flags, e.g. --trace-deopt.
             if let Ok(flags) = std::env::var("NSWIN_V8_FLAGS") {
                 v8::V8::set_flags_from_string(&flags);
+            }
+            // No-JIT targets (Xbox, Arbitrary Code Guard): V8 aborts at isolate setup unless jitless.
+            if let Some(flags) = crate::jit_policy::v8_flags() {
+                v8::V8::set_flags_from_string(flags);
             }
             let platform = v8::new_default_platform(0, false).make_shared();
             let _ = V8_PLATFORM.set(platform.clone());
