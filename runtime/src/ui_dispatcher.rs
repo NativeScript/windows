@@ -244,7 +244,11 @@ pub fn host_pumps_messages() -> bool {
 fn xaml_loaded() -> bool {
     use windows::core::w;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    unsafe { GetModuleHandleW(w!("Microsoft.UI.Xaml.dll")) }.is_ok()
+    // WinUI 3, or system XAML (UWP hosts such as Xbox).
+    unsafe {
+        GetModuleHandleW(w!("Microsoft.UI.Xaml.dll")).is_ok()
+            || GetModuleHandleW(w!("Windows.UI.Xaml.dll")).is_ok()
+    }
 }
 
 #[cfg(test)]

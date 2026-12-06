@@ -361,10 +361,14 @@ impl MetadataReader {
     /// Scopes are per-thread (like the declaration cache): each Runtime thread
     /// registers its own set, which `Runtime::new`'s auto-scan does automatically.
     pub fn register_winmd_file(path: &str) -> Result<(), String> {
-        let canonical = std::fs::canonicalize(path)
-            .map_err(|e| format!("winmd not found '{}': {}", path, e))?
-            .to_string_lossy()
-            .to_string();
+        // A UWP app (Xbox) may read its package files but not query the folders above them, so
+        // canonicalize can fail with access denied for a file that opens fine: key by the path as
+        // given then.
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(p) => p.to_string_lossy().to_string(),
+            Err(_) if std::path::Path::new(path).is_file() => path.to_string(),
+            Err(e) => return Err(format!("winmd not found '{}': {}", path, e)),
+        };
         let already_registered =
             SIDELOADED_PATHS.with(|p| !p.borrow_mut().insert(canonical.clone()));
         if already_registered {
