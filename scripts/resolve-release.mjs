@@ -7,6 +7,8 @@
 //   * push of a v* tag                 -> version from the tag, which is authoritative: every
 //     selected package is stamped to it (the packages carry their own package.json versions, so
 //     there is no single manifest to cross-check the tag against)
+//   * push of an xbox-v* tag           -> the three Xbox packages (@nativescript/xbox,
+//     xbox-quickjs, xbox-hermes) at the tag's version
 //   * workflow_dispatch without a version -> rolling "next" prerelease
 //
 // One version covers every package in a run: the classic runtime and the four engine variants are
@@ -34,14 +36,33 @@ const PACKAGES = {
   v8: { dir: "packages/windows-v8", name: "@nativescript/windows-v8" },
   // The Node-API addon: one package carrying a `windows.<triple>.node` per target.
   napi: { dir: "windows-napi", name: "@nativescript/windows-napi" },
+  // The prebuilt UWP host for Xbox plus one engine each (`xbox/package/build.ps1 -Engine <x>`).
+  // Versioned on their own, so `all` and v* tags leave them out: they release together from an
+  // xbox-v* tag, or one at a time from a dispatch.
+  xbox: { dir: "xbox/package", name: "@nativescript/xbox", separate: true, xbox: "classic" },
+  "xbox-quickjs": {
+    dir: "xbox/package-quickjs",
+    name: "@nativescript/xbox-quickjs",
+    separate: true,
+    xbox: "quickjs",
+    crate: "packages/windows-quickjs",
+  },
+  "xbox-hermes": {
+    dir: "xbox/package-hermes",
+    name: "@nativescript/xbox-hermes",
+    separate: true,
+    xbox: "hermes",
+    crate: "packages/windows-hermes",
+  },
 };
 const ENGINES = Object.keys(PACKAGES);
+const LOCKSTEP = ENGINES.filter((e) => !PACKAGES[e].separate);
 
 const USAGE = `Usage: node scripts/resolve-release.mjs [--version <version>] [--engine <engine>] [--skip-arm64]
 
   --version     release version to cut (leading "v" allowed); empty or omitted resolves from
                 GITHUB_REF (v* tag) or falls back to a rolling "next" prerelease
-  --engine      all (default) | ${ENGINES.join(" | ")}
+  --engine      all (default) | xbox-all | ${ENGINES.join(" | ")}
   --skip-arm64  build classic and windows-napi x64-only (the engine variants are x64-only
                 regardless)
   -h, --help    show this help`;
@@ -106,19 +127,24 @@ function npmTag(parsed, version) {
   return id;
 }
 
-const engine = values.engine.trim() || "all";
-if (engine !== "all" && !ENGINES.includes(engine)) {
-  console.error(`::error::Unknown engine "${engine}". Expected: all, ${ENGINES.join(", ")}`);
-  process.exit(1);
-}
-const engines = engine === "all" ? ENGINES : [engine];
-
 const inputVersion = values.version.trim();
 const ref = process.env.GITHUB_REF || "";
+const xboxTag = !inputVersion && ref.startsWith("refs/tags/xbox-v");
+
+const XBOX = ENGINES.filter((e) => PACKAGES[e].xbox);
+
+const engine = xboxTag ? "xbox-all" : values.engine.trim() || "all";
+if (engine !== "all" && engine !== "xbox-all" && !ENGINES.includes(engine)) {
+  console.error(`::error::Unknown engine "${engine}". Expected: all, xbox-all, ${ENGINES.join(", ")}`);
+  process.exit(1);
+}
+const engines = engine === "all" ? LOCKSTEP : engine === "xbox-all" ? XBOX : [engine];
 
 let version;
 if (inputVersion) {
   version = inputVersion.replace(/^v/, "");
+} else if (xboxTag) {
+  version = ref.slice("refs/tags/xbox-v".length);
 } else if (ref.startsWith("refs/tags/")) {
   version = ref.slice("refs/tags/".length).replace(/^v/, "");
 } else {
@@ -145,23 +171,27 @@ const tag = npmTag(parseVersion(version, "Release version"), version);
 //   npm_name         the published name
 //   tarball          what `npm pack` emits ("@scope/name" -> "scope-name-<version>.tgz")
 //   rust_targets     Rust targets to install and build: classic and napi also build arm64, and
-//                    napi builds one `.node` per target
+//                    napi builds one `.node` per target; xbox is x64 only (the consoles are x64)
 //   rust_workspaces  the Swatinem/rust-cache `workspaces` mapping; the engine packages are excluded
 //                    from the root workspace and build into their own target/ dir
+//   xbox_engine      Xbox packages: build.ps1's -Engine (empty otherwise)
 const allArchs = values["skip-arm64"]
   ? "x86_64-pc-windows-msvc"
   : "x86_64-pc-windows-msvc,aarch64-pc-windows-msvc";
 const matrix = {
   include: engines.map((e) => {
     const pkg = PACKAGES[e];
-    const inRootWorkspace = e === "classic" || e === "napi";
+    const inRootWorkspace = e === "classic" || e === "napi" || e === "xbox";
+    // An Xbox engine package builds the host in the root workspace and the engine in its crate.
+    const ownDir = pkg.crate ?? pkg.dir;
     return {
       engine: e,
       dir: pkg.dir,
       npm_name: pkg.name,
       tarball: `${pkg.name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`,
-      rust_targets: inRootWorkspace ? allArchs : "",
-      rust_workspaces: inRootWorkspace ? ". -> target" : `. -> target\n${pkg.dir} -> target`,
+      rust_targets: pkg.xbox ? "x86_64-pc-windows-msvc" : inRootWorkspace ? allArchs : "",
+      rust_workspaces: inRootWorkspace ? ". -> target" : `. -> target\n${ownDir} -> target`,
+      xbox_engine: pkg.xbox ?? "",
     };
   }),
 };
