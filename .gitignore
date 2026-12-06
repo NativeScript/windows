@@ -23,3 +23,7 @@ AppPackages/
 dotnet-bridge/publish/
 /dotnet-bridge-benchmarks/BenchmarkDotNet.Artifacts
 test-app/platforms/
+
+# Xbox host build output (xbox/package/build.ps1)
+xbox/package/framework/host/
+xbox/package/symbols/

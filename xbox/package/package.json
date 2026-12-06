@@ -1,0 +1,20 @@
+{
+  "name": "@nativescript/xbox",
+  "version": "0.1.0-alpha.0",
+  "description": "NativeScript runtime for Xbox (UWP, jitless V8). Apps deploy to a console in Developer Mode with `ns run xbox`.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NativeScript/windows.git",
+    "directory": "xbox/package"
+  },
+  "scripts": {
+    "build": "pwsh -File build.ps1"
+  },
+  "keywords": ["nativescript", "xbox", "uwp", "winrt"],
+  "license": "Apache-2.0",
+  "files": ["framework"],
+  "nativescript": {
+    "platform": "xbox",
+    "engine": "v8"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@nativescript/xbox-quickjs",
+  "version": "0.1.0-alpha.0",
+  "description": "NativeScript runtime for Xbox on QuickJS (UWP). Apps deploy to a console in Developer Mode with `ns run xbox`.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NativeScript/windows.git",
+    "directory": "xbox/package-quickjs"
+  },
+  "scripts": {
+    "build": "pwsh -File ../package/build.ps1 -Engine quickjs"
+  },
+  "keywords": ["nativescript", "xbox", "uwp", "winrt", "quickjs"],
+  "license": "Apache-2.0",
+  "files": ["framework"],
+  "nativescript": {
+    "platform": "xbox",
+    "engine": "quickjs"
+  }
+}
