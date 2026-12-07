@@ -22,14 +22,18 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 
 /// Mode for initializing .NET host. Controlled by `NS_DOTNET_MODE` env var.
 #[derive(PartialEq, Eq)]
-enum DotnetMode {
+pub(crate) enum DotnetMode {
     Auto,
     InProc,
     OutProc,
     Disabled,
 }
 
-fn get_dotnet_mode() -> DotnetMode {
+pub(crate) fn get_dotnet_mode() -> DotnetMode {
+    // CoreCLR needs a JIT: where V8 must run jitless (Xbox, Arbitrary Code Guard) .NET can't load.
+    if crate::jit_policy::jitless_required() {
+        return DotnetMode::Disabled;
+    }
     match std::env::var("NS_DOTNET_MODE") {
         Ok(s) => match s.to_ascii_lowercase().as_str() {
             "inproc" => DotnetMode::InProc,

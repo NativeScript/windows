@@ -1,0 +1,3 @@
+# build output (../package/build.ps1 -Engine quickjs)
+framework/
+symbols/

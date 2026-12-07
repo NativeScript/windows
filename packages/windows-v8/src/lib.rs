@@ -58,6 +58,10 @@ pub mod platform {
     /// The shim's C++ can't link NewDefaultPlatform, so V8 is initialized from Rust.
     pub fn initialize() {
         PLATFORM.get_or_init(|| {
+            // No-JIT targets (Xbox, Arbitrary Code Guard): V8 aborts at isolate setup unless jitless.
+            if let Some(flags) = runtime::jit_policy::v8_flags() {
+                v8::V8::set_flags_from_string(flags);
+            }
             let platform = v8::new_default_platform(0, false).make_shared();
             v8::V8::initialize_platform(platform.clone());
             v8::V8::initialize();

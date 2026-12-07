@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 
 fn main() {
+    xbox_delay_loads();
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let vendor = manifest.join("vendor");
     let variant = if cfg!(feature = "icu") { "icu" } else { "no-icu" };
@@ -55,4 +56,16 @@ fn profile_dir() -> Option<PathBuf> {
     let out = PathBuf::from(std::env::var("OUT_DIR").ok()?);
     let build = out.ancestors().find(|p| p.file_name() == Some("build".as_ref()))?;
     build.parent().map(PathBuf::from)
+}
+
+/// Xbox builds (`xbox` feature, @nativescript/xbox-*): delay-load the desktop-only DLLs the
+/// runtime imports from, which exist on Xbox but lack some exports. See nativescript/build.rs.
+fn xbox_delay_loads() {
+    let xbox = std::env::var_os("CARGO_FEATURE_XBOX").is_some();
+    if xbox && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        for dll in ["user32.dll", "dwmapi.dll", "dbghelp.dll"] {
+            println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:{dll}");
+        }
+        println!("cargo:rustc-link-arg-cdylib=delayimp.lib");
+    }
 }

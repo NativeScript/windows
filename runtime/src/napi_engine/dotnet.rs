@@ -1327,6 +1327,24 @@ pub fn install_dotnet(env: &Env) -> napi::Result<()> {
         return Ok(());
     }
 
+    let wrap_winrt_pointer_fn = env.create_function_from_closure(
+        "__nsWrapWinRTPointer",
+        |ctx: CallContext| native_wrap_winrt_pointer(&ctx),
+    )?;
+    global.set_named_property("__nsWrapWinRTPointer", wrap_winrt_pointer_fn)?;
+
+    let run_on_ui_fn =
+        env.create_function_from_closure("__nsRunOnUIThread", |ctx: CallContext| {
+            native_run_on_ui_thread(&ctx)
+        })?;
+    global.set_named_property("__nsRunOnUIThread", run_on_ui_fn)?;
+
+    // Without .NET (jitless hosts) the NSWinRT.dotnet layer stays out, so `Microsoft` /
+    // `System` remain plain WinRT namespaces.
+    if crate::dotnet::get_dotnet_mode() == crate::dotnet::DotnetMode::Disabled {
+        return Ok(());
+    }
+
     let invoke_fn =
         env.create_function_from_closure("__nsDotNetInvoke", |ctx: CallContext| {
             native_invoke(&ctx)
@@ -1351,23 +1369,11 @@ pub fn install_dotnet(env: &Env) -> napi::Result<()> {
     )?;
     global.set_named_property("__nsDotNetCreateJsSubclass", create_js_subclass_fn)?;
 
-    let wrap_winrt_pointer_fn = env.create_function_from_closure(
-        "__nsWrapWinRTPointer",
-        |ctx: CallContext| native_wrap_winrt_pointer(&ctx),
-    )?;
-    global.set_named_property("__nsWrapWinRTPointer", wrap_winrt_pointer_fn)?;
-
     let await_task_fn =
         env.create_function_from_closure("__nsDotNetAwaitTask", |ctx: CallContext| {
             native_await_task(&ctx)
         })?;
     global.set_named_property("__nsDotNetAwaitTask", await_task_fn)?;
-
-    let run_on_ui_fn =
-        env.create_function_from_closure("__nsRunOnUIThread", |ctx: CallContext| {
-            native_run_on_ui_thread(&ctx)
-        })?;
-    global.set_named_property("__nsRunOnUIThread", run_on_ui_fn)?;
 
     crate::dotnet::set_js_callback_dispatcher(napi_invoke_dotnet_js_callback);
 

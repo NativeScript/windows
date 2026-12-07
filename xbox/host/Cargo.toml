@@ -1,0 +1,35 @@
+[package]
+name = "xbox-host"
+version = "0.1.0"
+edition = "2021"
+description = "UWP host (system XAML) that runs NativeScript apps on Xbox in Developer Mode. Engine-agnostic: it loads the package's nativescript.dll (V8, QuickJS or Hermes). Shipped prebuilt in @nativescript/xbox*."
+publish = false
+
+[[bin]]
+name = "NativeScriptXbox"
+path = "src/main.rs"
+
+[dependencies]
+windows-core = "0.62"
+
+[dependencies.windows]
+workspace = true
+features = [
+    "ApplicationModel",
+    "ApplicationModel_Core",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage",
+    "Storage_FileProperties",
+    "Storage_Search",
+    "Storage_Streams",
+    "System",
+    "UI_Core",
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WinRT",
+]
+
+[build-dependencies]
+cc = "1"

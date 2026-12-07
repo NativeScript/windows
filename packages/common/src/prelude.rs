@@ -197,6 +197,39 @@ pub const PRELUDE: &str = r#"
   }
 })(globalThis);
 
+// requestAnimationFrame: callbacks run once per host pump (runtime_pump_timers, which a XAML host
+// drives once per compositor frame), as in the classic runtime. `__nsRequestFrame` asks the
+// native event loop for a frame; it calls `__nsRunAnimationFrames` from the pump.
+(function (g) {
+  'use strict';
+  if (typeof g.requestAnimationFrame === 'function' || typeof g.__nsRequestFrame !== 'function') {
+    return;
+  }
+  var nextId = 0;
+  var pending = new Map();
+  g.requestAnimationFrame = function requestAnimationFrame(callback) {
+    if (typeof callback !== 'function') { return 0; }
+    var id = ++nextId;
+    pending.set(id, callback);
+    if (pending.size === 1) { g.__nsRequestFrame(); }
+    return id;
+  };
+  g.cancelAnimationFrame = function cancelAnimationFrame(id) {
+    pending.delete(id);
+  };
+  g.__nsRunAnimationFrames = function () {
+    if (pending.size === 0) { return; }
+    var ts = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+    var callbacks = Array.from(pending.values());
+    pending.clear();
+    for (var i = 0; i < callbacks.length; i++) {
+      try { callbacks[i](ts); } catch (e) {
+        console.log('rAF error:', (e && e.stack) || e);
+      }
+    }
+  };
+})(globalThis);
+
 // CommonJS shim: webpack `target: 'node'` bundles (what NativeScript apps are built as) expect
 // `require`/`module`/`exports`/`__dirname`/`__filename` as globals: normally supplied by Node's
 // own module wrapper. This runtime is not Node, so we supply them here the same way the classic
@@ -237,6 +270,11 @@ pub const PRELUDE: &str = r#"
   function makeRequire(callerFile) {
     return function require(specifier) {
       if (specifier === 'ns:module' && g.__nsModuleBuiltin) { return g.__nsModuleBuiltin; }
+      // Node-API addons: `system_lib://name.node` (next to the app executable) or a `.node` path.
+      if (typeof specifier === 'string' && typeof g.__nsLoadNativeAddon === 'function' &&
+          (specifier.indexOf('system_lib://') === 0 || /\.node$/i.test(specifier))) {
+        return g.__nsLoadNativeAddon(specifier, callerFile || '', g.__nsAppRoot || '');
+      }
       var resolved = resolveSpecifier(specifier, callerFile);
       if (!resolved) { throw new Error('Cannot find module: ' + specifier); }
 

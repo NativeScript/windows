@@ -4413,14 +4413,18 @@ pub(crate) fn init_async_helpers(
     register!("__nsRemoveItemsSource", crate::handle_remove_items_source);
     register!("__nsUpdateItemsSource", crate::handle_update_items_source);
     register!("__nsResetItemsSource", crate::handle_reset_items_source);
-    register!("__nsDotNetInvoke", handle_dotnet_invoke);
-    register!("__nsDotNetInvokeBin", handle_dotnet_invoke_binary);
-    register!("__nsDotNetCreateDelegate", handle_dotnet_create_delegate);
-    register!(
-        "__nsDotNetCreateJsSubclass",
-        handle_dotnet_create_js_subclass
-    );
-    register!("__nsDotNetAwaitTask", handle_dotnet_await_task);
+    // Without .NET (jitless hosts) the NSWinRT.dotnet layer stays out, so `Microsoft` /
+    // `System` remain plain WinRT namespaces.
+    if crate::dotnet::get_dotnet_mode() != crate::dotnet::DotnetMode::Disabled {
+        register!("__nsDotNetInvoke", handle_dotnet_invoke);
+        register!("__nsDotNetInvokeBin", handle_dotnet_invoke_binary);
+        register!("__nsDotNetCreateDelegate", handle_dotnet_create_delegate);
+        register!(
+            "__nsDotNetCreateJsSubclass",
+            handle_dotnet_create_js_subclass
+        );
+        register!("__nsDotNetAwaitTask", handle_dotnet_await_task);
+    }
     register!("__nsWrapWinRTPointer", crate::handle_wrap_winrt_pointer);
     register!("__nsRunOnUIThread", handle_run_on_ui_thread);
     register!("__nsWin32Call", handle_win32_call);

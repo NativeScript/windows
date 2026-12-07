@@ -1,18 +1,23 @@
 name: npm release
 
 # Publishes the classic runtime — @nativescript/windows — the four engine variants —
-# @nativescript/windows-{hermes,jsc,quickjs,v8} — and the Node-API addon — @nativescript/windows-napi
-# — to npm via OIDC trusted publishing. npm matches a trusted publisher on repository + workflow
-# FILENAME + environment, so `npm_release.yml` and the `npm-publish` environment below are part of
-# the credential: renaming either breaks publishing for all six packages, and every package needs
-# its own trusted-publisher entry on npmjs.com.
+# @nativescript/windows-{hermes,jsc,quickjs,v8} — the Node-API addon — @nativescript/windows-napi
+# — and the Xbox packages — @nativescript/xbox{,-quickjs,-hermes} — to npm via OIDC trusted
+# publishing. npm matches a trusted publisher on repository + workflow FILENAME + environment, so
+# `npm_release.yml` and the `npm-publish` environment below are part of the credential: renaming
+# either breaks publishing for every package, and every package needs its own trusted-publisher
+# entry on npmjs.com.
+#
+# The Xbox packages are versioned on their own: `all` and v* tags leave them out. An xbox-v* tag
+# (or a dispatch with "xbox-all") releases all three; a dispatch can also release one.
 #
 # NOTE: `paths` filters deliberately do NOT accompany the tag trigger — a tag push can have an
 # empty changed-file set, and paths+tags together silently skip the run.
 on:
   push:
     tags:
-      - "v*" # -> all six packages at the tag's version
+      - "v*" # -> the six Windows packages at the tag's version
+      - "xbox-v*" # -> the three Xbox packages at the tag's version
   workflow_dispatch:
     inputs:
       engine:
@@ -20,7 +25,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, classic, hermes, jsc, quickjs, v8, napi]
+        options: [all, classic, hermes, jsc, quickjs, v8, napi, xbox-all, xbox, xbox-quickjs, xbox-hermes]
       version:
         description: "Release version to cut, e.g. 0.1.0-alpha.2 (dist-tag follows the prerelease id; a plain version publishes 'latest'). Leave empty for a rolling 'next' build."
         required: false
@@ -54,6 +59,10 @@ permissions:
 #   napi     `napi build --target <triple>` for each of `rust_targets` puts a
 #            windows-napi/windows.<triple>.node per arch into the one package; its loader picks
 #            the one for the running CPU.
+#
+#   xbox*    `xbox/package/build.ps1 -Engine <xbox_engine>` builds the UWP host (xbox/host, the same
+#            exe for every engine) and the engine's nativescript.dll (classic V8 jitless, QuickJS or
+#            Hermes) and stages them with the OneCore VC++ runtime under <dir>/framework/host.
 #
 # A release is: setup (resolve version + package matrix) -> build (one Windows job per package,
 # npm pack) -> publish (npm, OIDC). Everything the variants need is committed under
@@ -100,7 +109,7 @@ jobs:
     needs: setup
     strategy:
       fail-fast: false
-      # { include: [{ engine, dir, npm_name, tarball, rust_targets, rust_workspaces }, ...] } — the
+      # { include: [{ engine, dir, npm_name, tarball, rust_targets, rust_workspaces, xbox_engine }, ...] } — the
       # packages selected in `setup` (see scripts/resolve-release.mjs).
       matrix: ${{ fromJSON(needs.setup.outputs.build_matrix) }}
     env:
@@ -159,7 +168,7 @@ jobs:
       # with clang-cl from this exact path and silently falls back to `cl` (which then fails deep in
       # the C build) when it is absent. Fail early with the real reason instead.
       - name: Ensure clang-cl (quickjs shim)
-        if: ${{ matrix.engine == 'quickjs' }}
+        if: ${{ matrix.engine == 'quickjs' || matrix.engine == 'xbox-quickjs' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -175,14 +184,14 @@ jobs:
       # The classic build publishes ManifestMerger and dotnet-typings-gen with `dotnet publish`
       # every time; a variant only needs the SDK when it regenerates the shared framework.
       - name: Setup .NET
-        if: ${{ matrix.engine == 'classic' || (matrix.engine != 'napi' && (github.event_name == 'push' || inputs.rebuild_framework)) }}
+        if: ${{ matrix.engine == 'classic' || (matrix.engine != 'napi' && matrix.xbox_engine == '' && (github.event_name == 'push' || inputs.rebuild_framework)) }}
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           # dotnet-typings-gen targets net10.0; ManifestMerger is netstandard2.0 and builds on it.
           dotnet-version: "10.x"
       - name: Rebuild shared framework
         # Tag releases always rebuild, so a published variant never ships binaries built off CI.
-        if: ${{ matrix.engine != 'classic' && matrix.engine != 'napi' && (github.event_name == 'push' || inputs.rebuild_framework) }}
+        if: ${{ matrix.engine != 'classic' && matrix.engine != 'napi' && matrix.xbox_engine == '' && (github.event_name == 'push' || inputs.rebuild_framework) }}
         shell: pwsh
         # -SkipRelease -SkipDevtools: the classic V8 nativescript.dll is not staged into a variant
         # (the engine cdylib takes its place), so building it here would be thrown away.
@@ -235,8 +244,30 @@ jobs:
             throw "Expected one .node per target, found: $($nodes.Name -join ', ')"
           }
           $nodes | Format-Table Name, Length
+      - name: Build the Xbox host
+        if: ${{ matrix.xbox_engine != '' }}
+        shell: pwsh
+        env:
+          XBOX_ENGINE: ${{ matrix.xbox_engine }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./xbox/package/build.ps1 -Engine $env:XBOX_ENGINE
+          $hostDir = Join-Path $env:PACKAGE_DIR 'framework/host'
+          $names = @('NativeScriptXbox.exe', 'nativescript.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')
+          if ($env:XBOX_ENGINE -eq 'hermes') { $names += 'hermes.dll' }
+          $paths = @($names | ForEach-Object { Join-Path $hostDir $_ })
+          $missing = $paths | Where-Object { -not (Test-Path $_) }
+          if ($missing) { throw "Build output missing: $($missing -join ', ')" }
+      - name: Upload Xbox symbols
+        if: ${{ matrix.xbox_engine != '' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          # the PDBs aren't published; keep them to symbolize crash dumps from consoles
+          name: ${{ matrix.engine }}-symbols
+          path: ${{ matrix.dir }}/symbols/
+          if-no-files-found: warn
       - name: Build ${{ matrix.engine }} framework
-        if: ${{ matrix.engine != 'napi' }}
+        if: ${{ matrix.engine != 'napi' && matrix.xbox_engine == '' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
