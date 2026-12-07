@@ -45,6 +45,10 @@ pub(crate) fn set_com_teardown(value: bool) {
     COM_TEARDOWN.with(|c| c.set(value));
 }
 
+pub(crate) fn is_com_teardown() -> bool {
+    COM_TEARDOWN.with(|c| c.get())
+}
+
 /// Drop `value` (releasing any COM references it owns), or leak it while the apartment is being
 /// torn down: see `COM_TEARDOWN`.
 pub(crate) fn drop_unless_com_teardown<T>(value: T) {

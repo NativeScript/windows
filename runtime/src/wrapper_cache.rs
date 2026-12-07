@@ -32,7 +32,50 @@ unsafe extern "C" {
     );
 }
 
-/// Per-wrapper state, freed by the second-pass weak callback once V8 collects the wrapper.
+thread_local! {
+    /// Slots of collected wrappers, released by [`release_collected`] rather than in the weak
+    /// callback: releasing a COM object from another apartment pumps messages, and an incoming
+    /// call can run JS, which V8 forbids inside its callbacks.
+    static COLLECTED: std::cell::RefCell<Vec<Box<WrapperSlot>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RELEASE_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`release_collected`] as a UI-thread work item, so no XAML callback is on the stack while a
+/// release pumps messages; inline on threads without a XAML dispatcher.
+pub(crate) fn schedule_release() {
+    if RELEASE_QUEUED.with(|queued| queued.get()) || COLLECTED.with(|collected| collected.borrow().is_empty()) {
+        return;
+    }
+    let scheduled = crate::ui_dispatcher::defer_on_ui_thread(|| {
+        RELEASE_QUEUED.with(|queued| queued.set(false));
+        if std::panic::catch_unwind(release_collected).is_err() {
+            crate::store_last_js_error("panic while releasing collected wrappers".to_string());
+        }
+    });
+    if scheduled {
+        RELEASE_QUEUED.with(|queued| queued.set(true));
+    } else {
+        release_collected();
+    }
+}
+
+/// Releases the state of wrappers V8 has collected. Call where JS may run.
+pub(crate) fn release_collected() {
+    loop {
+        // Taken out first: a release can re-enter JS, which can collect and release again.
+        let Ok(slots) = COLLECTED.try_with(|collected| std::mem::take(&mut *collected.borrow_mut())) else {
+            return;
+        };
+        if slots.is_empty() {
+            return;
+        }
+        for slot in slots {
+            crate::global_fns::drop_unless_com_teardown(slot);
+        }
+    }
+}
+
+/// Per-wrapper state, freed once V8 collects the wrapper (see [`release_collected`]).
 pub(crate) struct WrapperSlot {
     ffi: DeclarationFFI,
     /// The weak global handle; null once the first-pass callback has reset it.
@@ -130,6 +173,7 @@ pub(crate) fn insert(
 /// during teardown. Collected wrappers still waiting
 /// for their second pass keep their slot, which that pass frees if it runs.
 pub(crate) fn clear() {
+    release_collected();
     let slots: Vec<NonNull<WrapperSlot>> =
         INSTANCE_CACHE.with(|cache| cache.borrow_mut().drain().map(|(_, slot)| slot).collect());
     for slot in slots {
@@ -170,6 +214,12 @@ unsafe extern "C" fn second_pass(info: *const WeakCallbackInfo) {
         })
         .unwrap_or(false);
     if unlinked {
-        crate::global_fns::drop_unless_com_teardown(unsafe { Box::from_raw(slot) });
+        let slot = unsafe { Box::from_raw(slot) };
+        if crate::global_fns::is_com_teardown() {
+            std::mem::forget(slot);
+            return;
+        }
+        // Fails only while the thread exits.
+        let _ = COLLECTED.try_with(|collected| collected.borrow_mut().push(slot));
     }
 }
