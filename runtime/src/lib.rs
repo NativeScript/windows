@@ -306,6 +306,7 @@ pub fn pump_dispatcher() {
     if let Some(platform) = V8_PLATFORM.get() {
         while v8::Platform::pump_message_loop(platform, isolate, false) {}
     }
+    crate::wrapper_cache::schedule_release();
 }
 
 #[cfg(feature = "classic")]
