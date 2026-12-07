@@ -54,6 +54,9 @@ namespace __PROJECT_NAME__
 
             // Capture before any await — continuations may resume on a thread pool thread.
             var dispatcherQueue = DispatcherQueue.GetForCurrentThread();
+#if DEBUG
+            DevSessionWatchdog.Start(dispatcherQueue);
+#endif
 
             // Show crash report from the previous run if one exists.
             try
