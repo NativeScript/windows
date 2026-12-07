@@ -26,7 +26,7 @@ jitless = ["runtime/jitless"]
 [dependencies]
 napi = { version = "2", default-features = false, features = ["napi8"] }
 # The engine-neutral WinRT runtime over Node-API, without its V8-based classic engine.
-runtime = { path = "../../runtime", default-features = false, features = ["napi_engine"] }
+runtime = { path = "../../runtime", default-features = false, features = ["napi_engine", "node_api"] }
 # rusty_v8 (V8 14.7, plain config): the V8 the C++ shim compiles and links against (src/lib.rs keeps
 # it in the link), and the V8 platform init from Rust (its NewDefaultPlatform returns a libc++
 # std::unique_ptr that can't be linked from the MSVC C++ shim).

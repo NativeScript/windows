@@ -154,6 +154,7 @@ pub fn install_module_natives(env: &Env, app_root: &str) -> napi::Result<()> {
         })?;
     global.set_named_property("__nsResolveModulePath", resolve_module_path)?;
 
+    #[cfg(feature = "node_api")]
     let load_native_addon =
         env.create_function_from_closure("__nsLoadNativeAddon", |ctx: CallContext| {
             let specifier = arg_string(&ctx, 0)?.unwrap_or_default();
@@ -162,6 +163,7 @@ pub fn install_module_natives(env: &Env, app_root: &str) -> napi::Result<()> {
             let value = native_addon::load(ctx.env, &specifier, &caller, &app_root)?;
             Ok(unsafe { JsUnknown::from_raw_unchecked(ctx.env.raw(), value) })
         })?;
+    #[cfg(feature = "node_api")]
     global.set_named_property("__nsLoadNativeAddon", load_native_addon)?;
 
     Ok(())
@@ -173,6 +175,7 @@ pub fn install_module_natives(env: &Env, app_root: &str) -> napi::Result<()> {
 /// executable, so the host has to export them (the Xbox host forwards them to this DLL). The Node
 /// half (threadsafe functions, async work, buffers, …) is `crate::node_api`. Each addon is
 /// initialised once.
+#[cfg(feature = "node_api")]
 mod native_addon {
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};

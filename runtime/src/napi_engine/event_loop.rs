@@ -84,6 +84,7 @@ pub fn pump_once_from_host<F: FnMut()>(env: &Env, drain_microtasks: &mut F) {
 
 fn pump_iteration<F: FnMut()>(env: &Env, drain_microtasks: &mut F, pump_messages: bool) {
     // Native addons' threadsafe-function calls and async-work completions (node_api's job queue).
+    #[cfg(feature = "node_api")]
     crate::node_api::drain();
     drain_microtasks();
     if pump_messages {

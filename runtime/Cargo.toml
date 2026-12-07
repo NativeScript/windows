@@ -88,9 +88,14 @@ module_runner = ["napi_engine", "dep:oxc", "dep:oxc_transformer_plugins"]
 # Always run V8 with --jitless (Xbox and other no-dynamic-code targets). Without it the runtime
 # still switches to jitless when the process cannot make memory executable (see jit_policy.rs).
 jitless = []
+# Node's half of Node-API (node_api.rs: threadsafe functions, async work, buffers, …) exported
+# from nativescript.dll, so `.node` addons load on a napi engine. The engine packages enable it;
+# the windows-napi addon must not, since it runs inside Node, which already provides that half (and
+# napi-rs resolves the engine half at runtime, so node_api.rs's imports would not link).
+node_api = ["napi_engine"]
 # The engine's Node-API already defines Node's buffer functions (napi_create_buffer, …), so
 # node_api.rs leaves them out (the QuickJS shim).
-engine_node_buffers = []
+engine_node_buffers = ["node_api"]
 
 [dev-dependencies]
 criterion = "0.5"

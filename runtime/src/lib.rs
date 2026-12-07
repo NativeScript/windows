@@ -38,7 +38,7 @@ pub mod napi_engine;
 pub mod animation_frames;
 #[cfg(feature = "classic")]
 mod native_addons;
-#[cfg(any(feature = "classic", feature = "napi_engine"))]
+#[cfg(any(feature = "classic", feature = "node_api"))]
 pub mod node_api;
 #[cfg(feature = "classic")]
 mod ns_proxy;
