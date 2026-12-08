@@ -221,3 +221,55 @@ fn large_modules_get_a_bytecode_cache_that_later_runs_consume() {
         assert_eq!(cache_files().len(), 1, "run {run}: exactly one cache file for the bundle");
     }
 }
+
+#[test]
+fn json_files_load_as_json_modules() {
+    let dir = app_dir(
+        "json",
+        &[
+            (
+                "bundle.mjs",
+                "import config from './config.json' with { type: 'json' };\n\
+                 const server = await import('./dev-server.json', { with: { type: 'json' } });\n\
+                 globalThis.__json = [config.name, config.list.length, server.default.origin].join(',');",
+            ),
+            ("config.json", "\u{feff}{ \"name\": \"app\", \"list\": [1, 2, 3] }"),
+            ("dev-server.json", "{\"origin\":\"http://127.0.0.1:5173\",\"token\":\"t\"}"),
+        ],
+    );
+    let mut runtime = Runtime::new(".");
+    let _ = crate::get_last_js_error();
+    run_entry(&mut runtime, &dir, "bundle.mjs");
+    assert_eq!(crate::get_last_js_error(), None);
+    assert_eq!(eval(&mut runtime, "globalThis.__json"), "app,3,http://127.0.0.1:5173");
+}
+
+#[test]
+fn a_json_file_that_is_code_is_not_run() {
+    let dir = app_dir(
+        "json-code",
+        &[
+            ("bundle.mjs", "import x from './evil.json' with { type: 'json' };\nglobalThis.__ran = true;"),
+            ("evil.json", "globalThis.__evil = true"),
+        ],
+    );
+    let mut runtime = Runtime::new(".");
+    let _ = crate::get_last_js_error();
+    run_entry(&mut runtime, &dir, "bundle.mjs");
+    let err = crate::get_last_js_error().expect("invalid JSON must fail the import");
+    assert!(err.contains("is not valid JSON"), "{err}");
+    assert_eq!(eval(&mut runtime, "String(globalThis.__evil)"), "undefined");
+    assert_eq!(eval(&mut runtime, "String(globalThis.__ran)"), "undefined");
+}
+
+#[test]
+fn timer_globals_exist_before_core_loads() {
+    let mut runtime = Runtime::new(".");
+    assert_eq!(
+        eval(
+            &mut runtime,
+            "[typeof setTimeout, typeof setInterval, typeof clearTimeout, typeof clearInterval].join(',')"
+        ),
+        "function,function,function,function"
+    );
+}

@@ -2540,7 +2540,32 @@ fn read_module_source(key: &str) -> Option<String> {
             }
         };
     }
-    crate::source_protect::read_text(key).or_else(|| fs::read_to_string(key).ok())
+    let text = crate::source_protect::read_text(key).or_else(|| fs::read_to_string(key).ok())?;
+    if is_json_module_key(key) {
+        return json_module_source(key, &text);
+    }
+    Some(text)
+}
+
+/// A local `.json` file, which loads as a JSON module (`import x from './f.json' with { type:
+/// 'json' }`). HTTP modules are excluded: the dev server already serves JSON imports as JS.
+fn is_json_module_key(key: &str) -> bool {
+    Path::new(key)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+/// A JSON module as the JS module every engine's loader compiles: the parsed document is its
+/// default export. Text that isn't JSON fails the import, so it never runs as code.
+fn json_module_source(key: &str, text: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match serde_json::from_str::<serde::de::IgnoredAny>(text) {
+        Ok(_) => Some(format!("export default {text};\n")),
+        Err(err) => {
+            record_load_error(key, format!("{key} is not valid JSON: {err}"));
+            None
+        }
+    }
 }
 
 /// The module loader's engine-neutral half, for engines whose module records live in their own

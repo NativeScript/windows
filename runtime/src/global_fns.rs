@@ -1249,6 +1249,19 @@ pub(crate) fn handle_worker_poll_messages_blocking(
 /// proxy extension infrastructure, and the `Function.prototype.extend` NativeScript API.
 const HELPER_SOURCE: &str = concat!(r#"
         (function () {
+            // The WHATWG timer globals, as the iOS/Android runtimes and the napi engines provide
+            // them, so code that runs before @nativescript/core (Vite's dev boot loader) has them.
+            [
+                ['setTimeout', '__ns__setTimeout'],
+                ['setInterval', '__ns__setInterval'],
+                ['clearTimeout', '__ns__clearTimeout'],
+                ['clearInterval', '__ns__clearInterval']
+            ].forEach(function (pair) {
+                if (typeof globalThis[pair[0]] !== 'function' && typeof globalThis[pair[1]] === 'function') {
+                    globalThis[pair[0]] = globalThis[pair[1]];
+                }
+            });
+
             if (typeof globalThis.queueMicrotask !== 'function') {
                 globalThis.queueMicrotask = function (callback) {
                     if (typeof callback !== 'function') {
