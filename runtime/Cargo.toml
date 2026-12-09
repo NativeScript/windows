@@ -29,7 +29,7 @@ runtime-devtools = { path = "../runtime-devtools", optional = true }
 napi = { version = "2", default-features = false, features = ["napi8"], optional = true }
 # The `module_runner` feature's ES module transform. Pinned: 0.146+ needs a newer rustc than the
 # toolchain here.
-oxc = { version = "=0.145.0", default-features = false, features = ["semantic", "codegen"], optional = true }
+oxc = { version = "=0.145.0", default-features = false, features = ["semantic", "codegen", "ast_visit"], optional = true }
 oxc_transformer_plugins = { version = "=0.145.0", optional = true }
 # Native crash reporter (napi_engine hosts): symbolize SEH faults via the host PDB.
 backtrace = "0.3"

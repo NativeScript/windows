@@ -2750,14 +2750,15 @@ pub mod esm_loader {
 #[cfg(feature = "classic")]
 type EsmEvaluated = (v8::Global<v8::Module>, v8::Global<v8::Value>);
 
+/// Load (unless registered) and link the graph rooted at `resolved`, without evaluating it.
 #[cfg(feature = "classic")]
-fn esm_load_and_evaluate(
+fn esm_load_and_instantiate(
     scope: &mut v8::PinScope<'_, '_>,
     spec: &str,
     referrer: Option<&str>,
     resolved: &str,
     source: Option<&str>,
-) -> Result<EsmEvaluated, v8::Global<v8::Value>> {
+) -> Result<v8::Global<v8::Module>, v8::Global<v8::Value>> {
     v8::tc_scope!(tc, scope);
     let fail = |tc: &mut v8::PinScope<'_, '_>, exc: Option<v8::Local<v8::Value>>, what: &str| {
         let exc = exc.unwrap_or_else(|| js_error_value(tc, &format!("ESM: failed to {what} {resolved}")));
@@ -2793,13 +2794,91 @@ fn esm_load_and_evaluate(
         let exc = tc.exception();
         return Err(fail(tc, exc, "link"));
     }
-    match module.evaluate(tc) {
-        Some(result) => Ok((v8::Global::new(tc, module), v8::Global::new(tc, result))),
+    Ok(v8::Global::new(tc, module))
+}
+
+#[cfg(feature = "classic")]
+fn esm_load_and_evaluate(
+    scope: &mut v8::PinScope<'_, '_>,
+    spec: &str,
+    referrer: Option<&str>,
+    resolved: &str,
+    source: Option<&str>,
+) -> Result<EsmEvaluated, v8::Global<v8::Value>> {
+    let module = esm_load_and_instantiate(scope, spec, referrer, resolved, source)?;
+    v8::tc_scope!(tc, scope);
+    let local = v8::Local::new(tc, &module);
+    match local.evaluate(tc) {
+        Some(result) => Ok((module, v8::Global::new(tc, result))),
         None => {
-            let exc = tc.exception();
-            Err(fail(tc, exc, "evaluate"))
+            let exc = tc
+                .exception()
+                .unwrap_or_else(|| js_error_value(tc, &format!("ESM: failed to evaluate {resolved}")));
+            Err(v8::Global::new(tc, exc))
         }
     }
+}
+
+/// `__nsEsmRequire(path, allowAsync)` for `require()` of an ES module: the namespace when the graph
+/// evaluates synchronously (or already has), its evaluation promise when it is still settling, or
+/// `'async'` (graph linked, not evaluated) for a top-level-await graph when `allowAsync` is false.
+#[cfg(feature = "classic")]
+pub(crate) fn handle_esm_require(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let spec = args.get(0).to_rust_string_lossy(scope);
+    let allow_async = args.get(1).boolean_value(scope);
+    let key = resolve_esm_path(&spec, None);
+    let module = match esm_load_and_instantiate(scope, &spec, None, &key, None) {
+        Ok(m) => v8::Local::new(scope, &m),
+        Err(exc) => {
+            let exc = v8::Local::new(scope, &exc);
+            scope.throw_exception(exc);
+            return;
+        }
+    };
+    if module.get_status() == v8::ModuleStatus::Errored {
+        let exc = module.get_exception();
+        scope.throw_exception(exc);
+        return;
+    }
+    if !allow_async && module.is_graph_async() {
+        if let Some(s) = v8::String::new(scope, "async") {
+            rv.set(s.into());
+        }
+        return;
+    }
+    // Re-entered through an import cycle: the partially initialized namespace, as for a static import.
+    if module.get_status() == v8::ModuleStatus::Evaluating {
+        rv.set(module.get_module_namespace());
+        return;
+    }
+    let Some(result) = module.evaluate(scope) else {
+        return;
+    };
+    match v8::Local::<v8::Promise>::try_from(result) {
+        Ok(p) if p.state() == v8::PromiseState::Pending => rv.set(p.into()),
+        Ok(p) if p.state() == v8::PromiseState::Rejected => {
+            p.mark_as_handled();
+            let exc = p.result(scope);
+            scope.throw_exception(exc);
+        }
+        _ => rv.set(module.get_module_namespace()),
+    }
+}
+
+/// `__nsEsmEvict(path)`: drop a module whose pumping require timed out, so a later import
+/// compiles and evaluates it afresh.
+#[cfg(feature = "classic")]
+pub(crate) fn handle_esm_evict(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let key = resolve_esm_path(&args.get(0).to_rust_string_lossy(scope), None);
+    rv.set(v8::Boolean::new(scope, evict_module_key(&key)).into());
 }
 
 thread_local! {

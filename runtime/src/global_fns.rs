@@ -4450,6 +4450,8 @@ pub(crate) fn init_async_helpers(
     register!("__nsModuleLoadedUrls", crate::handle_ns_module_loaded_urls);
     register!("__nsModuleSetDevBootComplete", crate::handle_ns_module_set_dev_boot_complete);
     register!("__nsEsmNamespace", crate::handle_esm_namespace);
+    register!("__nsEsmRequire", crate::handle_esm_require);
+    register!("__nsEsmEvict", crate::handle_esm_evict);
     register!("__nsRunLoopTurn", handle_run_loop_turn);
     register!("__nsRuntimeSetConfig", handle_runtime_set_config);
     register!("__nsRuntimeGetConfig", handle_runtime_get_config);

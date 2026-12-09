@@ -104,8 +104,8 @@ pub fn evict(key: &str) -> bool {
 }
 
 /// `ns:module` natives builtins.js wraps: `__nsModuleConfigureLoader(json)`,
-/// `__nsModuleInvalidate(urls) → removed count`, `__nsModuleLoadedUrls() → string[]` and
-/// `__nsEsmNamespace(spec)`.
+/// `__nsModuleInvalidate(urls) → removed count`, `__nsModuleLoadedUrls() → string[]`,
+/// `__nsEsmNamespace(spec)`, `__nsEsmRequire(spec, allowAsync)` and `__nsEsmEvict(spec)`.
 pub fn install_ns_module(env: &napi::Env) -> napi::Result<()> {
     use napi::{CallContext, JsObject, JsUnknown, NapiValue, ValueType};
 
@@ -177,5 +177,25 @@ pub fn install_ns_module(env: &napi::Env) -> napi::Result<()> {
         Ok(unsafe { JsUnknown::from_raw_unchecked(ctx.env.raw(), result) })
     })?;
     global.set_named_property("__nsEsmNamespace", namespace)?;
+
+    let require = env.create_function_from_closure("__nsEsmRequire", |ctx: CallContext| {
+        let spec = ctx.get::<JsUnknown>(0)?.coerce_to_string()?.into_utf8()?.as_str()?.to_owned();
+        let allow_async = ctx.length > 1 && ctx.get::<JsUnknown>(1)?.coerce_to_bool()?.get_value()?;
+        let key = CString::new(esm_loader::resolve(&spec, None)).map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        let mut result = std::ptr::null_mut();
+        let status = unsafe { crate::ffi::js_esm_require(ctx.env.raw(), key.as_ptr(), allow_async as i32, &mut result) };
+        if status != 0 || result.is_null() {
+            return Err(napi::Error::new(napi::Status::PendingException, String::new()));
+        }
+        Ok(unsafe { JsUnknown::from_raw_unchecked(ctx.env.raw(), result) })
+    })?;
+    global.set_named_property("__nsEsmRequire", require)?;
+
+    let evict = env.create_function_from_closure("__nsEsmEvict", |ctx: CallContext| {
+        let spec = ctx.get::<JsUnknown>(0)?.coerce_to_string()?.into_utf8()?.as_str()?.to_owned();
+        let key = CString::new(esm_loader::resolve(&spec, None)).map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        ctx.env.get_boolean(unsafe { crate::ffi::js_esm_evict(key.as_ptr()) } != 0)
+    })?;
+    global.set_named_property("__nsEsmEvict", evict)?;
     Ok(())
 }

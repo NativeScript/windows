@@ -484,3 +484,63 @@ fn ns_runtime_config_and_node_url() {
          TypeError:Unknown runtime config key: 'nope'|C:\\a b\\c.js|file:///C:/a%20b/c.js|TypeError:The URL must be of scheme file"
     );
 }
+
+fn settle(runtime: &mut Runtime, global: &str) -> String {
+    for _ in 0..300 {
+        crate::timers::pump();
+        let got = eval(runtime, &format!("String(globalThis.{global})"));
+        if got != "undefined" {
+            return got;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    "timeout".into()
+}
+
+#[test]
+fn require_esm_refuses_before_evaluating_and_evicts_on_timeout() {
+    let dir = app_dir(
+        "require-esm-rules",
+        &[
+            ("tla.mjs", "globalThis.__tlaRan = 1;\nawait new Promise((r) => setTimeout(r, 10));\nexport const late = 'late';"),
+            ("tla-root.mjs", "import { late } from './tla.mjs';\nexport const v = 'root:' + late;"),
+            ("dep.mjs", "export const d = 'D';"),
+            ("sync.mjs", "import { d } from './dep.mjs';\nexport const v = 'sync:' + d;"),
+            ("micro.mjs", "globalThis.__microRan = 1;\nawait null;\nexport const m = 1;"),
+            ("hang.mjs", "globalThis.__hang = (globalThis.__hang || 0) + 1;\nawait new Promise(() => {});\nexport const x = 1;"),
+        ],
+    );
+    let base = js_path(&dir);
+    let mut runtime = Runtime::new(".");
+    let setup = format!(
+        "var m = require('ns:module'), base = '{base}/';\n\
+         var err = function (f) {{ try {{ f(); return 'no-throw'; }} catch (e) {{ return e.message; }} }};"
+    );
+    eval(&mut runtime, &setup);
+
+    let refusal = eval(&mut runtime, "err(function () { m.createRequire(base)('./tla-root.mjs'); })");
+    assert!(
+        refusal.starts_with("require() cannot load ES module '")
+            && refusal.ends_with("tla-root.mjs': the module graph contains top-level await. Use import() or createPumpingRequire from ns:module instead."),
+        "{refusal}"
+    );
+    assert_eq!(eval(&mut runtime, "String(globalThis.__tlaRan)"), "undefined");
+    eval(&mut runtime, "import(base + 'tla-root.mjs').then(function (ns) { globalThis.__imported = ns.v; }, function (e) { globalThis.__imported = 'err:' + e.message; })");
+    assert_eq!(settle(&mut runtime, "__imported"), "root:late");
+
+    eval(
+        &mut runtime,
+        "Promise.resolve().then(function () {\n\
+           globalThis.__inMicrotask = [m.createRequire(base)('./sync.mjs').v,\n\
+             err(function () { m.createPumpingRequire(base)('./micro.mjs'); }).indexOf('from inside a microtask') > 0,\n\
+             String(globalThis.__microRan)].join('|');\n\
+         })",
+    );
+    assert_eq!(settle(&mut runtime, "__inMicrotask"), "sync:D|true|undefined");
+
+    let timeout = eval(&mut runtime, "err(function () { m.createPumpingRequire(base, { deadlineSeconds: 0.05 })('./hang.mjs'); })");
+    assert!(timeout.starts_with("Top-level await timed out for ES module "), "{timeout}");
+    assert_eq!(eval(&mut runtime, "String(globalThis.__hang)"), "1");
+    eval(&mut runtime, "import(base + 'hang.mjs'); 0");
+    assert_eq!(eval(&mut runtime, "String(globalThis.__hang)"), "2");
+}

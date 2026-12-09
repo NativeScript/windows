@@ -22,6 +22,7 @@
   var StringCtor = String;
   var TypeErrorCtor = TypeError;
   var ErrorCtor = Error;
+  var PromiseCtor = Promise;
 
   function getter(proto, name) {
     var d = proto && getOwnDescriptor(proto, name);
@@ -562,13 +563,19 @@
   // ---------------------------------------------------------------------------------------------
   // require() of an ES module (`.mjs`): Node's require(esm) rule, plus the pumping variant.
 
-  var engineImport = null;
-
-  function importModule(path) {
+  // The graph's namespace once it has evaluated synchronously, its evaluation promise while it
+  // settles, or 'async' (linked, not evaluated) for a top-level-await graph unless `allowAsync`.
+  function loadForRequire(path, allowAsync) {
     var runner = g.__nsEsmRunner;
-    if (runner && typeof runner.importModule === 'function') { return runner.importModule(path, null); }
-    if (engineImport === null) { engineImport = new Function('s', 'return import(s)'); }
-    return engineImport(path);
+    if (runner && typeof runner.requireModule === 'function') { return runner.requireModule(path, allowAsync); }
+    if (typeof g.__nsEsmRequire !== 'function') { throw new ErrorCtor('require() of ES modules is not available in this runtime'); }
+    return g.__nsEsmRequire(path, allowAsync);
+  }
+
+  function evictModule(path) {
+    var runner = g.__nsEsmRunner;
+    if (runner && typeof runner.evict === 'function') { runner.evict(path); }
+    else if (typeof g.__nsEsmEvict === 'function') { g.__nsEsmEvict(path); }
   }
 
   function pendingNamespace(path) {
@@ -614,34 +621,48 @@
     return facade;
   }
 
+  function asyncGraphRefusal(path) {
+    return new ErrorCtor("require() cannot load ES module '" + path + "': the module graph contains top-level await. Use import() or createPumpingRequire from ns:module instead.");
+  }
+
+  function microtaskRefusal(path) {
+    return new ErrorCtor("createPumpingRequire cannot settle module graph '" + path + "' from inside a microtask (after an await or inside a promise callback): the event loop cannot be pumped re-entrantly. Call it from a task context, or use import().");
+  }
+
   function requireEsm(path, pumping) {
-    var state = { done: false, failed: false, value: undefined };
-    importModule(path).then(function (ns) {
-      state.done = true;
-      state.value = ns;
-    }, function (e) {
-      state.done = true;
-      state.failed = true;
-      state.value = e;
-    });
-    runLoopTurn(false, false);
-    if (!state.done && pumping) {
-      if (insideMicrotask()) {
-        throw new ErrorCtor("createPumpingRequire cannot settle module graph '" + path + "' from inside a microtask (after an await or inside a promise callback): the event loop cannot be pumped re-entrantly. Call it from a task context, or use import().");
-      }
+    var result = loadForRequire(path, false);
+    if (result === 'async') {
+      if (!pumping) { throw asyncGraphRefusal(path); }
+      if (insideMicrotask()) { throw microtaskRefusal(path); }
+      result = loadForRequire(path, true);
+    }
+    if (result instanceof PromiseCtor) {
+      if (!pumping) { throw asyncGraphRefusal(path); }
+      var state = { done: false, failed: false, value: undefined };
+      result.then(function () {
+        state.done = true;
+      }, function (e) {
+        state.done = true;
+        state.failed = true;
+        state.value = e;
+      });
+      runLoopTurn(false, false);
+      if (!state.done && insideMicrotask()) { throw microtaskRefusal(path); }
       var end = Date.now() + pumping.deadlineSeconds * 1000;
       while (!state.done && Date.now() < end) { runLoopTurn(true, pumping.pumpRunLoop); }
       if (!state.done) {
-        if (pumping.throwOnTimeout) { throw new ErrorCtor('Top-level await timed out for ES module ' + path); }
+        if (pumping.throwOnTimeout) {
+          evictModule(path);
+          throw new ErrorCtor('Top-level await timed out for ES module ' + path);
+        }
         return pendingNamespace(path);
       }
+      if (state.failed) { throw state.value; }
+      result = pendingNamespace(path);
     }
-    if (!state.done) {
-      throw new ErrorCtor("require() cannot load ES module '" + path + "': the module graph contains top-level await. Use import() or createPumpingRequire from ns:module instead.");
-    }
-    if (state.failed) { throw state.value; }
-    return cjsExportsOf(state.value);
+    return cjsExportsOf(result);
   }
+
 
   // ---------------------------------------------------------------------------------------------
   // ns:module
