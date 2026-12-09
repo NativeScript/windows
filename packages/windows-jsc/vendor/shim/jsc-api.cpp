@@ -57,9 +57,40 @@ class JSString {
             return JSStringGetLength(_string);
         }
 
+        // lone surrogates become U+FFFD, as in Node; JSStringGetUTF8CString stops at them
+        std::string ToUTF8() const {
+            size_t length{JSStringGetLength(_string)};
+            const JSChar* chars{JSStringGetCharactersPtr(_string)};
+            std::string out;
+            out.reserve(length);
+            for (size_t i = 0; i < length; ++i) {
+                uint32_t c{chars[i]};
+                if (c >= 0xD800 && c <= 0xDBFF && i + 1 < length && chars[i + 1] >= 0xDC00 && chars[i + 1] <= 0xDFFF) {
+                    c = 0x10000 + ((c - 0xD800) << 10) + (chars[++i] - 0xDC00);
+                } else if (c >= 0xD800 && c <= 0xDFFF) {
+                    c = 0xFFFD;
+                }
+                if (c < 0x80) {
+                    out += static_cast<char>(c);
+                } else if (c < 0x800) {
+                    out += static_cast<char>(0xC0 | (c >> 6));
+                    out += static_cast<char>(0x80 | (c & 0x3F));
+                } else if (c < 0x10000) {
+                    out += static_cast<char>(0xE0 | (c >> 12));
+                    out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+                    out += static_cast<char>(0x80 | (c & 0x3F));
+                } else {
+                    out += static_cast<char>(0xF0 | (c >> 18));
+                    out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+                    out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+                    out += static_cast<char>(0x80 | (c & 0x3F));
+                }
+            }
+            return out;
+        }
+
         size_t LengthUTF8() const {
-            std::vector<char> buffer(JSStringGetMaximumUTF8CStringSize(_string));
-            return JSStringGetUTF8CString(_string, buffer.data(), buffer.size()) - 1;
+            return ToUTF8().size();
         }
 
         size_t LengthLatin1() const {
@@ -78,11 +109,20 @@ class JSString {
             }
         }
 
+        // truncates on a character boundary and null-terminates, as Node does
         void CopyToUTF8(char* buf, size_t bufsize, size_t* result) const {
-            size_t size{JSStringGetUTF8CString(_string, buf, bufsize)};
+            size_t size{0};
+            if (bufsize > 0) {
+                std::string utf8{ToUTF8()};
+                size = std::min(utf8.size(), bufsize - 1);
+                while (size > 0 && size < utf8.size() && (static_cast<unsigned char>(utf8[size]) & 0xC0) == 0x80) {
+                    --size;
+                }
+                std::memcpy(buf, utf8.data(), size);
+                buf[size] = '\0';
+            }
             if (result != nullptr) {
-                // JSStringGetUTF8CString returns size with null terminator.
-                *result = size - 1;
+                *result = size;
             }
         }
 
@@ -272,23 +312,32 @@ class ConstructorInfo : public NativeInfo {
                 return napi_set_last_error(env, napi_generic_failure);
             }
 
-            JSObjectRef constructor{JSObjectMakeConstructor(env->context, info->_class, CallAsConstructor)};
+            // a callable object on Function.prototype, like a class: typeof is
+            // 'function', a plain call reaches the callback with no new.target, and instances
+            // still get the instance class's own prototype
+            JSObjectRef constructor{JSObjectMake(env->context, ConstructorClass(), nullptr)};
             JSValueRef exception{};
+            // JSObjectSetProperty drops attributes for a name inherited from the prototype chain
             if (length) {
-                napi_value name;
-                napi_create_string_utf8(env, utf8name, length, &name);
-                JSObjectSetProperty(env->context, constructor, JSString("name"), ToJSValue(name), kJSPropertyAttributeNone, &exception);
+                napi_property_descriptor name{};
+                name.utf8name = "name";
+                napi_create_string_utf8(env, utf8name, length, &name.value);
+                name.attributes = napi_configurable;
+                CHECK_NAPI(napi_define_properties(env, ToNapi(constructor), 1, &name));
             }
-            JSObjectRef prototype{(JSObjectRef) JSObjectGetProperty(env->context, constructor, JSString("prototype"), &exception)};
-
-//            JSObjectSetPrototype(env->context, prototype, JSObjectGetPrototype(env->context, constructor));
-//            JSObjectSetPrototype(env->context, constructor, prototype);
+            JSObjectRef sample{JSObjectMake(env->context, info->_class, nullptr)};
+            JSObjectRef prototype{JSValueToObject(env->context, JSObjectGetPrototype(env->context, sample), &exception)};
+            CHECK_JSC(env, exception);
+            JSObjectSetProperty(env->context, constructor, JSString("prototype"), prototype,
+                                kJSPropertyAttributeDontEnum | kJSPropertyAttributeDontDelete | kJSPropertyAttributeReadOnly, &exception);
 
             NativeInfo::SetNativeInfo(env->context, constructor, info->_class, "[[jsc_constructor_info]]", info);
 
-            JSObjectSetProperty(env->context, prototype, JSString("constructor"), constructor,
-                                kJSPropertyAttributeNone, &exception);
-            CHECK_JSC(env, exception);
+            napi_property_descriptor back{};
+            back.utf8name = "constructor";
+            back.value = ToNapi(constructor);
+            back.attributes = static_cast<napi_property_attributes>(napi_writable | napi_configurable);
+            CHECK_NAPI(napi_define_properties(env, ToNapi(prototype), 1, &back));
 
             *result = ToNapi(constructor);
             return napi_ok;
@@ -310,6 +359,61 @@ class ConstructorInfo : public NativeInfo {
 
         ~ConstructorInfo() {
             JSClassRelease(_class);
+        }
+
+        static JSClassRef ConstructorClass() {
+            static JSClassRef ctorClass = [] {
+                JSClassDefinition definition{kJSClassDefinitionEmpty};
+                definition.attributes = kJSClassAttributeNoAutomaticPrototype;
+                definition.initialize = InitializeConstructor;
+                definition.callAsFunction = CallAsFunction;
+                definition.callAsConstructor = CallAsConstructor;
+                definition.hasInstance = HasInstance;
+                return JSClassCreate(&definition);
+            }();
+            return ctorClass;
+        }
+
+        static void InitializeConstructor(JSContextRef ctx, JSObjectRef object) {
+            JSObjectRef function = JSValueToObject(ctx, JSObjectGetProperty(ctx, JSContextGetGlobalObject(ctx), JSString("Function"), nullptr), nullptr);
+            if (function) JSObjectSetPrototype(ctx, object, JSObjectGetPrototype(ctx, function));
+        }
+
+        // OrdinaryHasInstance: callback objects answer instanceof only through this
+        static bool HasInstance(JSContextRef ctx, JSObjectRef constructor, JSValueRef value, JSValueRef* exception) {
+            if (!JSValueIsObject(ctx, value)) return false;
+            JSValueRef prototype = JSObjectGetProperty(ctx, constructor, JSString("prototype"), exception);
+            if (*exception || !JSValueIsObject(ctx, prototype)) return false;
+            JSObjectRef object = JSValueToObject(ctx, value, exception);
+            while (object) {
+                JSValueRef next = JSObjectGetPrototype(ctx, object);
+                if (JSValueIsStrictEqual(ctx, next, prototype)) return true;
+                object = JSValueIsObject(ctx, next) ? JSValueToObject(ctx, next, nullptr) : nullptr;
+            }
+            return false;
+        }
+
+        // JSObjectCallAsFunctionCallback: `X()` without new
+        static JSValueRef CallAsFunction(JSContextRef ctx,
+        JSObjectRef function,
+        JSObjectRef thisObject,
+        size_t argumentCount,
+        const JSValueRef arguments[],
+        JSValueRef* exception) {
+            ConstructorInfo* info = NativeInfo::GetNativeInfo<ConstructorInfo>(ctx, function, "[[jsc_constructor_info]]");
+            napi_clear_last_error(info->_env);
+            napi_callback_info__ cbinfo{};
+            cbinfo.thisArg = ToNapi(thisObject);
+            cbinfo.newTarget = nullptr;
+            cbinfo.argc = argumentCount;
+            cbinfo.argv = ToNapi(arguments);
+            cbinfo.data = info->_data;
+            napi_value result = info->_cb(info->_env, &cbinfo);
+            if (info->_env->last_exception != nullptr) {
+                *exception = info->_env->last_exception;
+                info->_env->last_exception = nullptr;
+            }
+            return ToJSValue(result);
         }
 
         // JSObjectCallAsConstructorCallback
@@ -1161,7 +1265,7 @@ napi_status napi_define_properties(napi_env env,
         CHECK_NAPI(napi_set_named_property(env, descriptor, "configurable", configurable));
 
         napi_value enumerable{};
-        CHECK_NAPI(napi_get_boolean(env, (p->attributes & napi_configurable), &enumerable));
+        CHECK_NAPI(napi_get_boolean(env, (p->attributes & napi_enumerable), &enumerable));
         CHECK_NAPI(napi_set_named_property(env, descriptor, "enumerable", enumerable));
 
         if (p->getter != nullptr || p->setter != nullptr) {
@@ -1179,6 +1283,9 @@ napi_status napi_define_properties(napi_env env,
             napi_value method{};
             CHECK_NAPI(napi_create_function(env, p->utf8name, NAPI_AUTO_LENGTH, p->method, p->data, &method));
             CHECK_NAPI(napi_set_named_property(env, descriptor, "value", method));
+            napi_value writable{};
+            CHECK_NAPI(napi_get_boolean(env, (p->attributes & napi_writable), &writable));
+            CHECK_NAPI(napi_set_named_property(env, descriptor, "writable", writable));
         } else {
             RETURN_STATUS_IF_FALSE(env, p->value != nullptr, napi_invalid_arg);
 
@@ -2534,10 +2641,21 @@ napi_status napi_get_dataview_info(napi_env env,
         *byte_length = static_cast<size_t>(doubleValue);
     }
 
+    size_t offset{0};
+    if (data != nullptr || byte_offset != nullptr) {
+        napi_value value{};
+        double doubleValue{};
+        CHECK_NAPI(napi_get_named_property(env, dataview, "byteOffset", &value));
+        CHECK_NAPI(napi_get_value_double(env, value, &doubleValue));
+        offset = static_cast<size_t>(doubleValue);
+    }
+
+    // as in Node, `data` starts at the view, not at its buffer
     if (data != nullptr) {
         napi_value value{};
         CHECK_NAPI(napi_get_named_property(env, dataview, "buffer", &value));
         CHECK_NAPI(napi_get_arraybuffer_info(env, value, data, nullptr));
+        if (*data != nullptr) *data = static_cast<uint8_t*>(*data) + offset;
     }
 
     if (arraybuffer != nullptr) {
@@ -2545,11 +2663,7 @@ napi_status napi_get_dataview_info(napi_env env,
     }
 
     if (byte_offset != nullptr) {
-        napi_value value{};
-        double doubleValue{};
-        CHECK_NAPI(napi_get_named_property(env, dataview, "byteOffset", &value));
-        CHECK_NAPI(napi_get_value_double(env, value, &doubleValue));
-        *byte_offset = static_cast<size_t>(doubleValue);
+        *byte_offset = offset;
     }
 
     return napi_ok;
