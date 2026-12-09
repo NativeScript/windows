@@ -4591,14 +4591,22 @@ napi_status qjs_runtime_after_gc_callback(napi_env env, napi_finalize cb, void *
 
 napi_status qjs_execute_pending_jobs(napi_env env) {
     CHECK_ARG(env)
+    // A nested drain (from a job) is a no-op, as a V8 microtask checkpoint is.
+    static _Thread_local int draining = 0;
+    if (draining) {
+        return napi_clear_last_error(env);
+    }
+    draining = 1;
     int error;
     do {
         JSContext *context;
         error = JS_ExecutePendingJob(JS_GetRuntime(env->context), &context);
         if (error == -1) {
+            draining = 0;
             return napi_set_last_error(env, napi_pending_exception, NULL, 0, NULL);
         }
     } while (error != 0);
+    draining = 0;
 
     return napi_clear_last_error(env);
 }

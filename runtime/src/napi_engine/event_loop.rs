@@ -76,8 +76,9 @@ pub fn set_microtask_drain(drain: impl FnMut() + 'static) {
     DRAIN.with(|d| *d.borrow_mut() = Some(Box::new(drain)));
 }
 
-/// Runs the registered drain; a nested call (from JS the drain runs) is a no-op.
-fn drain_registered() {
+/// Runs the registered drain. Hosts drain through this too, so a nested call (from a microtask)
+/// is a no-op, as a V8 microtask checkpoint is.
+pub fn drain_microtasks() {
     let Some(mut drain) = DRAIN.with(|d| d.borrow_mut().take()) else {
         return;
     };
@@ -93,11 +94,11 @@ fn drain_registered() {
 /// `__nsRunLoopTurn(pumpTasks, pumpRunLoop)`: drain microtasks and, when pumping, run one loop
 /// iteration (Win32 messages only with `pump_run_loop`), then wait briefly for more work.
 pub(crate) fn run_loop_turn(env: &Env, pump_tasks: bool, pump_run_loop: bool) {
-    drain_registered();
+    drain_microtasks();
     if !pump_tasks {
         return;
     }
-    let mut drain = drain_registered;
+    let mut drain = drain_microtasks;
     pump_iteration(env, &mut drain, pump_run_loop);
     let wait_ms = if timers::has_immediates() {
         0

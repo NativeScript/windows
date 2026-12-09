@@ -2263,6 +2263,14 @@ fn resolve_esm_path(specifier: &str, referrer_path: Option<&str>) -> String {
 /// specifiers resolve against the app directory. Bundled output only emits relative imports,
 /// so a bare one is either an app-root path or unresolvable either way.
 fn resolve_file_specifier(specifier: &str, referrer_path: Option<&str>) -> String {
+    // A verbatim path's `?` is not a query; canonicalize below restores the prefix.
+    let unc;
+    let specifier = if let Some(rest) = specifier.strip_prefix(r"\\?\UNC\") {
+        unc = format!(r"\\{rest}");
+        unc.as_str()
+    } else {
+        specifier.strip_prefix(r"\\?\").unwrap_or(specifier)
+    };
     let specifier = if specifier.starts_with("file:") || !specifier.contains("://") {
         specifier.split(['?', '#']).next().unwrap_or(specifier)
     } else {

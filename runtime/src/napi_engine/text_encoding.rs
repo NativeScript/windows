@@ -332,7 +332,7 @@ fn class(env: &Env, name: &str, ctor: napi::Callback, getters: &[(&str, napi::Ca
     let class = env.define_class(name, ctor, &props)?;
     // Symbol.toStringTag on the prototype, configurable and non-writable as WebIDL has it.
     let proto: JsObject = unsafe { JsObject::from_raw_unchecked(env.raw(), class.raw()) }.get_named_property("prototype")?;
-    let symbol_ctor: JsObject = env.get_global()?.get_named_property("Symbol")?;
+    let symbol_ctor: JsObject = env.get_global()?.get_named_property_unchecked("Symbol")?;
     let tag: napi::JsUnknown = symbol_ctor.get_named_property("toStringTag")?;
     let tag_value = env.create_string(name)?;
     let descriptor = sys::napi_property_descriptor {
@@ -351,13 +351,27 @@ fn class(env: &Env, name: &str, ctor: napi::Callback, getters: &[(&str, napi::Ca
 
 /// Define `TextEncoder` / `TextDecoder` on the global (writable, configurable, non-enumerable),
 /// unless the host already has them (Node, Bun, Deno).
+/// Node's own TextEncoder/TextDecoder stay; an engine's built-in ones (Hermes) are replaced so
+/// every engine shares the same labels and errors.
+fn running_in_node(global: &napi::JsGlobal) -> napi::Result<bool> {
+    let process: napi::JsUnknown = global.get_named_property("process")?;
+    if process.get_type()? != napi::ValueType::Object {
+        return Ok(false);
+    }
+    let process: JsObject = unsafe { process.cast() };
+    let versions: napi::JsUnknown = process.get_named_property("versions")?;
+    if versions.get_type()? != napi::ValueType::Object {
+        return Ok(false);
+    }
+    let versions: JsObject = unsafe { versions.cast() };
+    let node: napi::JsUnknown = versions.get_named_property("node")?;
+    Ok(node.get_type()? == napi::ValueType::String)
+}
+
 pub fn install(env: &Env) -> napi::Result<()> {
     let mut global = env.get_global()?;
-    if global.has_named_property("TextDecoder")? && global.has_named_property("TextEncoder")? {
-        let existing: napi::JsUnknown = global.get_named_property("TextDecoder")?;
-        if existing.get_type()? == napi::ValueType::Function {
-            return Ok(());
-        }
+    if running_in_node(&global)? {
+        return Ok(());
     }
     let encoder = class(env, "TextEncoder", encoder_ctor, &[("encoding", encoder_encoding)], &[("encode", encode), ("encodeInto", encode_into)])?;
     let decoder = class(

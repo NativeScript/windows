@@ -136,7 +136,7 @@ pub extern "C" fn runtime_pump_timers() {
     let _ = std::panic::catch_unwind(|| unsafe {
         if let Some(raw) = host_env() {
             let env = Env::from_raw(raw as napi::sys::napi_env);
-            let mut drain = || host::drain_microtasks(raw);
+            let mut drain = || runtime::napi_engine::event_loop::drain_microtasks();
             host_abi::pump_once(&env, &mut drain);
         }
     });

@@ -394,6 +394,7 @@ fn pumping_require_settles_top_level_await() {
     );
     let base = js_path(&dir);
     let mut runtime = Runtime::new(".");
+    runtime.register_delegate_isolate_ptr();
     let got = eval(
         &mut runtime,
         &format!(
@@ -512,6 +513,7 @@ fn require_esm_refuses_before_evaluating_and_evicts_on_timeout() {
     );
     let base = js_path(&dir);
     let mut runtime = Runtime::new(".");
+    runtime.register_delegate_isolate_ptr();
     let setup = format!(
         "var m = require('ns:module'), base = '{base}/';\n\
          var err = function (f) {{ try {{ f(); return 'no-throw'; }} catch (e) {{ return e.message; }} }};"
