@@ -270,6 +270,7 @@ pub const PRELUDE: &str = r#"
   function makeRequire(callerFile) {
     return function require(specifier) {
       if (specifier === 'ns:module' && g.__nsModuleBuiltin) { return g.__nsModuleBuiltin; }
+      if (specifier === 'node:module' && g.__nsNodeModuleBuiltin) { return g.__nsNodeModuleBuiltin; }
       // Node-API addons: `system_lib://name.node` (next to the app executable) or a `.node` path.
       if (typeof specifier === 'string' && typeof g.__nsLoadNativeAddon === 'function' &&
           (specifier.indexOf('system_lib://') === 0 || /\.node$/i.test(specifier))) {
@@ -312,6 +313,27 @@ pub const PRELUDE: &str = r#"
 
   g.require = makeRequire(null);
 
+  function createRequire(filenameOrURL) {
+    var value = filenameOrURL && typeof filenameOrURL === 'object' ? filenameOrURL.href : filenameOrURL;
+    if (typeof value !== 'string') {
+      throw new TypeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string.");
+    }
+    if (/^https?:/.test(value)) {
+      throw new TypeError('createRequire() cannot take an http(s) URL (' + value + '): use import() for remote modules.');
+    }
+    if (value.indexOf('app:') === 0) {
+      var appRoot = (g.__nsAppRoot || '').replace(/[\\\/]+$/, '');
+      value = appRoot + '\\app\\' + value.replace(/^app:\/*/, '').replace(/\//g, '\\');
+    } else if (value.indexOf('file:') === 0) {
+      value = decodeURIComponent(value.replace(/^file:\/\/(localhost)?/, '').replace(/[?#].*$/, '')).replace(/^\/([A-Za-z]:)/, '$1');
+    }
+    // a folder, as in Node
+    if (/[\\\/]$/.test(value)) { value += 'noop.js'; }
+    return makeRequire(value);
+  }
+
+  Object.defineProperty(g, '__nsNodeModuleBuiltin', { value: Object.freeze({ createRequire: createRequire }), enumerable: false });
+
   // The `ns:module` builtin (require/import/import()): the dev-loader control surface
   // @nativescript/vite's HMR client drives, as on iOS/Android and the classic runtime. Present
   // only on engines with a module loader (the natives come from the engine package). Members are
@@ -331,19 +353,7 @@ pub const PRELUDE: &str = r#"
       setDevBootComplete: function setDevBootComplete(done) {
         if (typeof g.__nsModuleSetDevBootComplete === 'function') { g.__nsModuleSetDevBootComplete(!!done); }
       },
-      createRequire: function createRequire(filenameOrURL) {
-        var value = filenameOrURL && typeof filenameOrURL === 'object' ? filenameOrURL.href : filenameOrURL;
-        if (typeof value !== 'string') {
-          throw new TypeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string.");
-        }
-        if (/^https?:/.test(value)) {
-          throw new TypeError('createRequire() cannot take an http(s) URL (' + value + '): use import() for remote modules.');
-        }
-        if (value.indexOf('file:') === 0) {
-          value = decodeURIComponent(value.replace(/^file:\/\/(localhost)?/, '').replace(/[?#].*$/, '')).replace(/^\/([A-Za-z]:)/, '$1');
-        }
-        return makeRequire(value);
-      }
+      createRequire: createRequire
     };
     Object.defineProperty(g, '__nsModuleBuiltin', { value: Object.freeze(nsModule), enumerable: false });
   }

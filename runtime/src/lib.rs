@@ -2175,6 +2175,12 @@ thread_local! {
 }
 
 const NS_MODULE_BUILTIN: &str = "ns:module";
+/// Imported by every `@nativescript/vite` chunk that uses `require`.
+const NODE_MODULE_BUILTIN: &str = "node:module";
+
+fn is_builtin(key: &str) -> bool {
+    key == NS_MODULE_BUILTIN || key == NODE_MODULE_BUILTIN
+}
 
 /// Resolve a module specifier to its registry key: `ns:module` for the builtin, a canonical URL
 /// for modules served over HTTP(S), otherwise an absolute file path.
@@ -2183,13 +2189,13 @@ const NS_MODULE_BUILTIN: &str = "ns:module";
 /// absolute URLs, then relative/root-absolute specifiers from an HTTP referrer (resolved as URLs,
 /// the way a browser does), then files.
 fn resolve_esm_path(specifier: &str, referrer_path: Option<&str>) -> String {
-    if specifier == NS_MODULE_BUILTIN {
+    if is_builtin(specifier) {
         return specifier.to_string();
     }
     let mut spec = crate::esm_http::repair_collapsed_scheme(specifier);
     if let Some(mapped) = crate::esm_http::lookup_import_map(&spec, referrer_path.unwrap_or("")) {
         spec = mapped;
-        if spec == NS_MODULE_BUILTIN {
+        if is_builtin(&spec) {
             return spec;
         }
     }
@@ -2317,7 +2323,7 @@ unsafe extern "C" fn esm_import_meta(
     let Some(path) = ESM_HASH_TO_PATH.with(|m| m.borrow().get(&hash).cloned()) else {
         return;
     };
-    if crate::esm_http::is_http(&path) || path == NS_MODULE_BUILTIN {
+    if crate::esm_http::is_http(&path) || is_builtin(&path) {
         // A served module's identity is its URL; it has no file name or directory.
         if let (Some(k), Some(v)) = (v8::String::new(scope, "url"), v8::String::new(scope, &path)) {
             let _ = meta.create_data_property(scope, k.into(), v.into());
@@ -2403,6 +2409,10 @@ export default m;\n\
 export const configureLoader = m.configureLoader, invalidateModules = m.invalidateModules, \
 getLoadedModuleUrls = m.getLoadedModuleUrls, createRequire = m.createRequire, \
 setDevBootComplete = m.setDevBootComplete;\n";
+
+const NODE_MODULE_SOURCE: &str = "const m = globalThis.__nsNodeModuleBuiltin;\n\
+export default m;\n\
+export const createRequire = m.createRequire;\n";
 
 /// Registry key for a URL handed in by JS (`invalidateModules`): canonical for HTTP, a path for
 /// `file://`, verbatim otherwise.
@@ -2530,6 +2540,9 @@ fn record_load_error(key: &str, reason: String) {
 fn read_module_source(key: &str) -> Option<String> {
     if key == NS_MODULE_BUILTIN {
         return Some(NS_MODULE_SOURCE.to_string());
+    }
+    if key == NODE_MODULE_BUILTIN {
+        return Some(NODE_MODULE_SOURCE.to_string());
     }
     if crate::esm_http::is_http(key) {
         return match crate::esm_http::fetch_module(&http_fetch_url(key), key) {

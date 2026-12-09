@@ -2646,6 +2646,7 @@ include_str!("js/crypto.js"), r#"
             function makeRequire(callerFile) {
                 return function require(specifier) {
                     if (specifier === 'ns:module' && globalThis.__nsModuleBuiltin) return globalThis.__nsModuleBuiltin;
+                    if (specifier === 'node:module' && globalThis.__nsNodeModuleBuiltin) return globalThis.__nsNodeModuleBuiltin;
                     // Node-API addons: `system_lib://name.node` (next to the app executable) or a
                     // path to a `.node` file.
                     if (typeof specifier === 'string' && typeof globalThis.__nsLoadNativeAddon === 'function' &&
@@ -2690,6 +2691,27 @@ include_str!("js/crypto.js"), r#"
 
             globalThis.require = makeRequire(null);
 
+            function createRequire(filenameOrURL) {
+                var value = filenameOrURL && typeof filenameOrURL === 'object' ? filenameOrURL.href : filenameOrURL;
+                if (typeof value !== 'string') {
+                    throw new TypeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string.");
+                }
+                if (/^https?:/.test(value)) {
+                    throw new TypeError('createRequire() cannot take an http(s) URL (' + value + '): use import() for remote modules.');
+                }
+                if (value.indexOf('app:') === 0) {
+                    var appRoot = (globalThis.__nsAppRoot || '').replace(/[\\/]+$/, '');
+                    value = appRoot + '\\app\\' + value.replace(/^app:\/*/, '').replace(/\//g, '\\');
+                } else if (value.indexOf('file:') === 0) {
+                    value = decodeURIComponent(value.replace(/^file:\/\/(localhost)?/, '').replace(/[?#].*$/, '')).replace(/^\/([A-Za-z]:)/, '$1');
+                }
+                // a folder, as in Node
+                if (/[\\/]$/.test(value)) value += 'noop.js';
+                return makeRequire(value);
+            }
+
+            Object.defineProperty(globalThis, '__nsNodeModuleBuiltin', { value: Object.freeze({ createRequire: createRequire }), enumerable: false });
+
             // The `ns:module` builtin (require/import/import()): the dev-loader control surface
             // @nativescript/vite's HMR client drives, as on iOS/Android. Members are frozen and
             // non-throwing to feature-detect.
@@ -2708,19 +2730,7 @@ include_str!("js/crypto.js"), r#"
                     setDevBootComplete: function setDevBootComplete(done) {
                         if (typeof globalThis.__nsModuleSetDevBootComplete === 'function') globalThis.__nsModuleSetDevBootComplete(!!done);
                     },
-                    createRequire: function createRequire(filenameOrURL) {
-                        var value = filenameOrURL && typeof filenameOrURL === 'object' ? filenameOrURL.href : filenameOrURL;
-                        if (typeof value !== 'string') {
-                            throw new TypeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string.");
-                        }
-                        if (/^https?:/.test(value)) {
-                            throw new TypeError('createRequire() cannot take an http(s) URL (' + value + '): use import() for remote modules.');
-                        }
-                        if (value.indexOf('file:') === 0) {
-                            value = decodeURIComponent(value.replace(/^file:\/\/(localhost)?/, '').replace(/[?#].*$/, '')).replace(/^\/([A-Za-z]:)/, '$1');
-                        }
-                        return makeRequire(value);
-                    },
+                    createRequire: createRequire,
                 };
                 Object.defineProperty(globalThis, '__nsModuleBuiltin', { value: Object.freeze(nsModule), enumerable: false });
             }
