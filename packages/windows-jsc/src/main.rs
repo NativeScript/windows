@@ -57,9 +57,16 @@ fn main() {
         // attached; drop it so install_globals's install-if-missing check installs the
         // runtime's real console instead.
         let _ = run_script(&env, "delete globalThis.console;");
+        // createPumpingRequire refuses top-level-await graphs: microtasks only drain on return.
+        let _ = run_script(&env, "globalThis.__nsMicrotasksDrainOnReturn = true;");
         if let Err(e) = runtime::napi_engine::globals::install_globals(&env) {
             eprintln!("install_globals failed: {e}");
             std::process::exit(1);
+        }
+        // CommonJS natives for the prelude's require shim, rooted at the working directory.
+        let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Err(e) = runtime::napi_engine::module_natives::install_module_natives(&env, &cwd) {
+            eprintln!("module natives install failed: {e}");
         }
         match runtime::napi_engine::ns_proxy::create_namespace_proxy(&env, "Windows") {
             Ok(windows_ns) => {
@@ -74,16 +81,16 @@ fn main() {
         }
 
         let _ = run_script(&env, ns_windows_common::url_polyfill::POLYFILL); // URL/URLSearchParams
-        // Before the prelude, which builds `__nsModuleBuiltin` over the runner's natives.
+        // Before the prelude, whose builtins.js wraps the runner's natives.
         if let Err(e) = runtime::napi_engine::module_runner::install(&env, eval_for_modules) {
             eprintln!("module runner install failed: {e}");
         }
         let _ = run_script(&env, ns_windows_common::prelude::PRELUDE); // queueMicrotask + NSWinRT
-        let drain = || {
-            // No-op in the JSC shim (JSC drains microtasks when the VM returns to the host);
-            // kept so all four hosts share the same loop contract.
+        runtime::napi_engine::event_loop::set_microtask_drain(move || {
             ffi::js_execute_pending_jobs(env_raw);
-        };
+        });
+        // A no-op in the JSC shim (JSC drains microtasks when the VM returns to the host).
+        let drain = || runtime::napi_engine::event_loop::drain_microtasks();
 
         // App mode: `nativescript-windows <script.js>`: run the script, then drive the event
         // loop (timers, WinRT async completions, microtasks) until the app goes idle.

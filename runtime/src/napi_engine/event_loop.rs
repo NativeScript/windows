@@ -13,7 +13,7 @@
 //! JSC shims, `jsr_drain_microtasks` on Hermes, a no-op on JSC which drains on VM exit), so the
 //! host passes it in as a closure.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use napi::{Env, JsUnknown, ValueType};
@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::napi_engine::timers;
 
 thread_local! {
+    /// The engine's microtask pump, for natives that drive the loop from inside JS.
+    static DRAIN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     static KEEP_ALIVE: Cell<i64> = const { Cell::new(0) };
     /// `__nsRequestFrame()` was called: run the prelude's animation-frame callbacks at the next pump.
     static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -66,6 +68,49 @@ pub fn install_loop_natives(env: &Env) -> napi::Result<()> {
     })?;
     global.set_named_property("__nsLoopRelease", release_fn)?;
     Ok(())
+}
+
+/// Register the engine's microtask pump (the closure hosts pass to `pump_once`) so
+/// `createPumpingRequire` can drive the loop from inside a JS call.
+pub fn set_microtask_drain(drain: impl FnMut() + 'static) {
+    DRAIN.with(|d| *d.borrow_mut() = Some(Box::new(drain)));
+}
+
+/// Runs the registered drain. Hosts drain through this too, so a nested call (from a microtask)
+/// is a no-op, as a V8 microtask checkpoint is.
+pub fn drain_microtasks() {
+    let Some(mut drain) = DRAIN.with(|d| d.borrow_mut().take()) else {
+        return;
+    };
+    drain();
+    DRAIN.with(|d| {
+        let mut slot = d.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(drain);
+        }
+    });
+}
+
+/// `__nsRunLoopTurn(pumpTasks, pumpRunLoop)`: drain microtasks and, when pumping, run one loop
+/// iteration (Win32 messages only with `pump_run_loop`), then wait briefly for more work.
+pub(crate) fn run_loop_turn(env: &Env, pump_tasks: bool, pump_run_loop: bool) {
+    drain_microtasks();
+    if !pump_tasks {
+        return;
+    }
+    let mut drain = drain_microtasks;
+    pump_iteration(env, &mut drain, pump_run_loop);
+    let wait_ms = if timers::has_immediates() {
+        0
+    } else {
+        timers::next_due()
+            .map(|due| due.saturating_duration_since(Instant::now()).as_millis() as u32)
+            .unwrap_or(1)
+            .min(1)
+    };
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
 }
 
 /// Run one iteration of the loop: drain microtasks, pump the Windows message queue, fire due

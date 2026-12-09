@@ -37,7 +37,7 @@ static void OnV8OOMError(const char* location, const v8::OOMDetails& details) {
 
 // ES module loader. Node-API has no module surface, so module records are compiled, linked and
 // evaluated here against V8 directly. Resolution, source loading (files, the sealed app.nsbundle,
-// HTTP dev-server modules, the `ns:module` builtin) and error text come from windows-v8's
+// HTTP dev-server modules, the `ns:` / `node:` builtins) and error text come from windows-v8's
 // src/esm.rs, which forwards to the classic runtime's loader so both engines resolve a graph the
 // same way. Strings returned by the ns_esm_* callbacks are freed with ns_esm_free.
 extern "C" char* ns_esm_resolve(const char* spec, const char* referrer);
@@ -204,7 +204,8 @@ void InitImportMeta(v8::Local<v8::Context> ctx, v8::Local<v8::Module> module,
     auto set = [&](const char* name, const std::string& value) {
         (void)meta->CreateDataProperty(ctx, Str(iso, name), Str(iso, value)).FromMaybe(false);
     };
-    if (key.rfind("http://", 0) == 0 || key.rfind("https://", 0) == 0 || key == "ns:module") {
+    if (key.rfind("http://", 0) == 0 || key.rfind("https://", 0) == 0 || key.rfind("ns:", 0) == 0 ||
+        key.rfind("node:", 0) == 0) {
         set("url", key);
         return;
     }
@@ -217,12 +218,11 @@ void InitImportMeta(v8::Local<v8::Context> ctx, v8::Local<v8::Module> module,
     set("dirname", sep == std::string::npos ? std::string() : path.substr(0, sep));
 }
 
-// Load (unless registered), link and evaluate the graph rooted at `key`, from `source` when the
-// caller already has the root's text. False leaves an exception pending on `tc`.
-bool LoadAndEvaluate(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::TryCatch& tc,
-                     const std::string& spec, const std::string* referrer, const std::string& key,
-                     const std::string* source, v8::Local<v8::Module>* module_out,
-                     v8::Local<v8::Value>* result_out) {
+// Load (unless registered) and link the graph rooted at `key`, from `source` when the caller
+// already has the root's text. False leaves an exception pending on `tc`.
+bool LoadAndInstantiate(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::TryCatch& tc,
+                        const std::string& spec, const std::string* referrer, const std::string& key,
+                        const std::string* source, v8::Local<v8::Module>* module_out) {
     auto fail = [&](const char* what) {
         if (!tc.HasCaught()) ThrowError(iso, std::string("ESM: failed to ") + what + " " + key);
         return false;
@@ -243,10 +243,20 @@ bool LoadAndEvaluate(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::TryCatch&
     }
     v8::Local<v8::Module> module = g_registry.find(key)->second.Get(iso);
     if (module->InstantiateModule(ctx, ResolveModule).IsNothing()) return fail("link");
-    v8::Local<v8::Value> result;
-    if (!module->Evaluate(ctx).ToLocal(&result)) return fail("evaluate");
     *module_out = module;
-    *result_out = result;
+    return true;
+}
+
+// LoadAndInstantiate, then evaluate.
+bool LoadAndEvaluate(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::TryCatch& tc,
+                     const std::string& spec, const std::string* referrer, const std::string& key,
+                     const std::string* source, v8::Local<v8::Module>* module_out,
+                     v8::Local<v8::Value>* result_out) {
+    if (!LoadAndInstantiate(iso, ctx, tc, spec, referrer, key, source, module_out)) return false;
+    if (!(*module_out)->Evaluate(ctx).ToLocal(result_out)) {
+        if (!tc.HasCaught()) ThrowError(iso, "ESM: failed to evaluate " + key);
+        return false;
+    }
     return true;
 }
 
@@ -490,6 +500,65 @@ napi_status js_run_module(napi_env env, const char* source, const char* key) {
 // already linked keep the old record. Returns 1 when a record was removed.
 int js_esm_evict(const char* key) {
     return key && esm::Evict(key) ? 1 : 0;
+}
+
+// The namespace of a registered (instantiated) module, which may still be evaluating; NULL when
+// there is none. Called from a napi callback, so the handle lands in its scope.
+napi_status js_esm_namespace(napi_env env, const char* key, napi_value* result) {
+    if (!env || !key || !result) return napi_invalid_arg;
+    *result = nullptr;
+    auto it = esm::g_registry.find(key);
+    if (it == esm::g_registry.end()) return napi_ok;
+    v8::Local<v8::Module> module = it->second.Get(env->isolate);
+    if (module->GetStatus() < v8::Module::kInstantiated) return napi_ok;
+    *result = v8impl::JsValueFromV8LocalValue(module->GetModuleNamespace());
+    return napi_ok;
+}
+
+// `require()` of an ES module: the namespace when the graph evaluates synchronously (or already
+// has), its evaluation promise while it settles, or the string "async" (linked, not evaluated) for a
+// top-level-await graph when `allow_async` is 0. Failures leave the exception pending.
+napi_status js_esm_require(napi_env env, const char* key, int allow_async, napi_value* result) {
+    if (!env || !key || !result) return napi_invalid_arg;
+    v8::Isolate* iso = env->isolate;
+    v8::Local<v8::Context> ctx = env->context();
+    std::string k(key);
+    v8::Local<v8::Module> module;
+    v8::Local<v8::Value> exception;
+    v8::Local<v8::Value> out;
+    {
+        v8::TryCatch tc(iso);
+        if (!esm::LoadAndInstantiate(iso, ctx, tc, k, nullptr, k, nullptr, &module)) {
+            exception = tc.Exception();
+        } else if (module->GetStatus() == v8::Module::kErrored) {
+            exception = module->GetException();
+        } else if (!allow_async && module->IsGraphAsync()) {
+            out = esm::Str(iso, "async");
+        } else if (module->GetStatus() == v8::Module::kEvaluating) {
+            out = module->GetModuleNamespace();
+        } else {
+            v8::Local<v8::Value> evaluated;
+            if (!module->Evaluate(ctx).ToLocal(&evaluated)) {
+                exception = tc.HasCaught() ? tc.Exception() : v8::Local<v8::Value>();
+            } else if (evaluated->IsPromise() &&
+                       evaluated.As<v8::Promise>()->State() == v8::Promise::kPending) {
+                out = evaluated;
+            } else if (evaluated->IsPromise() &&
+                       evaluated.As<v8::Promise>()->State() == v8::Promise::kRejected) {
+                evaluated.As<v8::Promise>()->MarkAsHandled();
+                exception = evaluated.As<v8::Promise>()->Result();
+            } else {
+                out = module->GetModuleNamespace();
+            }
+        }
+    }
+    if (out.IsEmpty()) {
+        if (exception.IsEmpty()) exception = v8::Exception::Error(esm::Str(iso, "ESM: failed to load " + k));
+        iso->ThrowException(exception);
+        return napi_pending_exception;
+    }
+    *result = v8impl::JsValueFromV8LocalValue(out);
+    return napi_ok;
 }
 
 // Calls `visit(key, user)` for every registered module.

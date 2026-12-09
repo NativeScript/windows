@@ -1,15 +1,16 @@
 //! ES modules for napi engines without a module loader reachable through their shim (QuickJS,
 //! Hermes, JSC; Hermes can't parse `import`/`export` at all). Each module is transformed with oxc's
-//! `ModuleRunnerTransform` (Vite's ssrTransform) into an async function whose imports, exports,
+//! `ModuleRunnerTransform` (Vite's ssrTransform) into a function whose imports, exports,
 //! `import.meta` and `import()` go through runtime calls, and a JS module runner (`RUNNER`) keeps
-//! the registry, links imports, resolves cycles and settles dynamic imports. Exports are getters,
-//! hoisted above the imports, so live bindings hold through import cycles.
+//! the registry, links the static graph, then evaluates each module after its dependencies.
+//! Exports are getters, hoisted above the imports, so live bindings hold through import cycles.
 //!
 //! Resolution, source loading (files, the sealed app.nsbundle, HTTP dev-server modules, the
-//! `ns:module` builtin) and error text come from `crate::esm_loader`, as for the V8 engines, so a
+//! `ns:` / `node:` builtins) and error text come from `crate::esm_loader`, as for the V8 engines, so a
 //! graph resolves the same way on every engine. The engine supplies only its script evaluator.
-//! Top-level await is supported (every module body is async); `import()` from a classic script is
-//! not, since that syntax never reaches the transform.
+//! Only a module with top-level await gets an async wrapper, so a graph without one evaluates
+//! synchronously (and `require()` can load it from anywhere). `import()` from a classic script is
+//! not supported, since that syntax never reaches the transform.
 
 use std::cell::Cell;
 
@@ -26,15 +27,47 @@ thread_local! {
 }
 
 /// The runner's module body parameters, in the order `RUNNER` passes them.
-const WRAPPER_HEAD: &str = "(async function (__vite_ssr_exports__, __vite_ssr_import_meta__, \
+const WRAPPER_PARAMS: &str = "(__vite_ssr_exports__, __vite_ssr_import_meta__, \
 __vite_ssr_import__, __vite_ssr_dynamic_import__, __vite_ssr_exportAll__, __vite_ssr_exportName__) \
 {\"use strict\";\n";
 const WRAPPER_TAIL: &str = "\n})";
 
-/// A transformed module: the wrapper function's source and the specifiers it imports statically.
+/// A transformed module: the wrapper function's source, the specifiers it imports statically (in
+/// source order) and whether it uses top-level await (only then is the wrapper async).
 pub struct Transformed {
     pub code: String,
     pub deps: Vec<String>,
+    pub has_tla: bool,
+}
+
+/// Finds `await`, `for await` and `await using` outside function bodies.
+#[derive(Default)]
+struct TopLevelAwait(bool);
+
+impl<'a> oxc::ast_visit::Visit<'a> for TopLevelAwait {
+    fn visit_await_expression(&mut self, _it: &oxc::ast::ast::AwaitExpression<'a>) {
+        self.0 = true;
+    }
+
+    fn visit_for_of_statement(&mut self, it: &oxc::ast::ast::ForOfStatement<'a>) {
+        if it.r#await {
+            self.0 = true;
+        } else {
+            oxc::ast_visit::walk::walk_for_of_statement(self, it);
+        }
+    }
+
+    fn visit_variable_declaration(&mut self, it: &oxc::ast::ast::VariableDeclaration<'a>) {
+        if it.kind == oxc::ast::ast::VariableDeclarationKind::AwaitUsing {
+            self.0 = true;
+        } else {
+            oxc::ast_visit::walk::walk_variable_declaration(self, it);
+        }
+    }
+
+    fn visit_function(&mut self, _it: &oxc::ast::ast::Function<'a>, _flags: oxc::syntax::scope::ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _it: &oxc::ast::ast::ArrowFunctionExpression<'a>) {}
 }
 
 fn line_col(source: &str, offset: usize) -> (usize, usize) {
@@ -68,12 +101,24 @@ pub fn transform(source: &str, key: &str) -> Result<Transformed, String> {
         });
     }
     let mut program = parsed.program;
+    let mut tla = TopLevelAwait::default();
+    oxc::ast_visit::Visit::visit_program(&mut tla, &program);
+    let order = |spec: &str| {
+        parsed
+            .module_record
+            .requested_modules
+            .get(spec)
+            .and_then(|uses| uses.iter().map(|u| u.span.start).min())
+            .unwrap_or(u32::MAX)
+    };
     let scoping = SemanticBuilder::new().build(&program).semantic.into_scoping();
     let (deps, _dynamic) = ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
-    let body = Codegen::new().build(&program).code;
+    // The runner evaluates a module's dependencies before its body, so imports are plain calls.
+    let body = Codegen::new().build(&program).code.replace("await __vite_ssr_import__(", "__vite_ssr_import__(");
     let mut deps: Vec<String> = deps.into_iter().collect();
-    deps.sort();
-    Ok(Transformed { code: format!("{WRAPPER_HEAD}{body}{WRAPPER_TAIL}"), deps })
+    deps.sort_by(|a, b| order(a).cmp(&order(b)).then_with(|| a.cmp(b)));
+    let head = if tla.0 { "(async function " } else { "(function " };
+    Ok(Transformed { code: format!("{head}{WRAPPER_PARAMS}{body}{WRAPPER_TAIL}"), deps, has_tla: tla.0 })
 }
 
 fn arg_string(ctx: &CallContext, index: usize) -> napi::Result<Option<String>> {
@@ -132,8 +177,8 @@ fn take_exception(env: &Env) -> String {
         .unwrap_or_else(|_| "<unprintable exception>".into())
 }
 
-/// `__nsEsmLoad(key, spec, referrer) → { fn, deps }`: read, transform and evaluate a module's
-/// wrapper. Throws the not-found reason, a SyntaxError, or the engine's own evaluation error.
+/// `__nsEsmLoad(key, spec, referrer) → { fn, deps, async }`: read, transform and evaluate a
+/// module's wrapper. Throws the not-found reason, a SyntaxError, or the engine's own evaluation error.
 fn load(ctx: CallContext) -> napi::Result<JsObject> {
     let env = &ctx.env;
     let key = arg_string(&ctx, 0)?.unwrap_or_default();
@@ -159,12 +204,13 @@ fn load(ctx: CallContext) -> napi::Result<JsObject> {
     let mut out = env.create_object()?;
     out.set_named_property("fn", unsafe { JsUnknown::from_raw_unchecked(env.raw(), function) })?;
     out.set_named_property("deps", deps)?;
+    out.set_named_property("async", env.get_boolean(transformed.has_tla)?)?;
     Ok(out)
 }
 
 /// Install the runner's natives and the runner itself, then `ns:module`'s natives over it. Call
-/// after `host_abi::initialize_runtime` and before the shared prelude (which builds
-/// `__nsModuleBuiltin` from `__nsModuleConfigureLoader`).
+/// after `host_abi::initialize_runtime` and before the shared prelude (whose builtins.js registers
+/// `ns:module` when `__nsModuleConfigureLoader` exists).
 pub fn install(env: &Env, eval: EvalScript) -> napi::Result<()> {
     EVAL.with(|e| e.set(Some(eval)));
     let mut global = env.get_global()?;
@@ -265,8 +311,9 @@ pub const RUNNER: &str = r#"
   var forget = g.__nsEsmForget;
   var report = g.__nsEsmReportError;
 
-  // Registry key -> { key, exports, promise, evaluated, stack }. `stack` is the static import
-  // chain the module was first reached through, which is how a cycle is recognized.
+  // Registry key -> { key, exports, fn, async, specs, deps, status, promise, error }. `deps` maps
+  // each static import specifier to its record once the module is linked; `status` is 'linked',
+  // 'evaluating', 'evaluated' or 'errored'.
   var registry = new Map();
 
   function newNamespace() {
@@ -278,7 +325,7 @@ pub const RUNNER: &str = r#"
   // `import.meta`: `url` (a file:/// URL, as bundlers' `new URL(x, import.meta.url)` expect),
   // `filename` and `dirname`. A served module's identity is its URL alone.
   function importMeta(key) {
-    if (/^https?:\/\//.test(key) || key === 'ns:module') { return { url: key }; }
+    if (/^(https?:\/\/|ns:|node:)/.test(key)) { return { url: key }; }
     var path = key.indexOf('\\\\?\\') === 0 ? key.slice(4) : key;
     var sep = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'));
     return {
@@ -314,52 +361,89 @@ pub const RUNNER: &str = r#"
     return removed;
   }
 
-  // Load and start evaluating `key`. A load failure throws and leaves nothing registered, so a
-  // later import retries it.
-  function instantiate(key, spec, referrer, parentStack) {
-    var loaded = load(key, spec, referrer);
-    var record = { key: key, exports: newNamespace(), promise: null, evaluated: false, stack: parentStack.concat([key]) };
-    registry.set(key, record);
-
-    // Fetch the dependencies served over HTTP concurrently before the body awaits them in turn.
-    var deps = [];
-    for (var i = 0; i < loaded.deps.length; i++) {
-      var dep = resolve(loaded.deps[i], key);
-      if (!registry.has(dep) && deps.indexOf(dep) < 0) { deps.push(dep); }
+  // Load `key` and its static imports, transitively, without evaluating anything. A load failure
+  // throws; the modules loaded so far stay registered and the next import retries the rest.
+  function link(key, spec, referrer, visiting) {
+    var record = registry.get(key);
+    if (!record) {
+      var loaded = load(key, spec, referrer);
+      record = { key: key, exports: newNamespace(), fn: loaded.fn, async: !!loaded.async, specs: loaded.deps,
+                 deps: null, status: 'linked', promise: null, error: undefined };
+      registry.set(key, record);
     }
-    if (deps.length > 1) { prefetch(deps); }
-
-    var exports = record.exports;
-    record.promise = loaded.fn.call(
-      undefined,
-      exports,
-      importMeta(key),
-      function (s) { return importFrom(s, record); },
-      function (s) { return dynamicImport(s, key); },
-      function (source) { exportAll(exports, source); },
-      function (name, getter) { defineExport(exports, name, getter); }
-    ).then(function () {
-      record.evaluated = true;
-      return exports;
-    });
+    if (record.deps || visiting.indexOf(key) >= 0) { return record; }
+    visiting.push(key);
+    var keys = [];
+    var missing = [];
+    for (var i = 0; i < record.specs.length; i++) {
+      keys.push(resolve(record.specs[i], key));
+      if (!registry.has(keys[i]) && missing.indexOf(keys[i]) < 0) { missing.push(keys[i]); }
+    }
+    // Fetch the dependencies served over HTTP concurrently before loading them in turn.
+    if (missing.length > 1) { prefetch(missing); }
+    var deps = Object.create(null);
+    for (var j = 0; j < keys.length; j++) {
+      deps[record.specs[j]] = link(keys[j], record.specs[j], key, visiting);
+    }
+    record.deps = deps;
     return record;
   }
 
-  // Static import from `importer`'s body.
-  function importFrom(spec, importer) {
-    var key = resolve(spec, importer.key);
-    var record = registry.get(key);
-    if (record) {
-      // Inside an import cycle, take the partially evaluated exports: their getters fill in once
-      // the module's body runs.
-      if (record.evaluated || importer.stack.indexOf(key) >= 0) { return record.exports; }
-      return record.promise;
+  function hasTopLevelAwait(record, seen) {
+    if (seen.indexOf(record) >= 0) { return false; }
+    seen.push(record);
+    if (record.async) { return true; }
+    for (var i = 0; i < record.specs.length; i++) {
+      if (hasTopLevelAwait(record.deps[record.specs[i]], seen)) { return true; }
     }
+    return false;
+  }
+
+  function runBody(record) {
+    var exports = record.exports;
+    return record.fn.call(
+      undefined,
+      exports,
+      importMeta(record.key),
+      function (s) { return record.deps[s] ? record.deps[s].exports : undefined; },
+      function (s) { return dynamicImport(s, record.key); },
+      function (source) { exportAll(exports, source); },
+      function (name, getter) { defineExport(exports, name, getter); }
+    );
+  }
+
+  // Evaluate a linked module after its dependencies, in import order. Returns undefined once it has
+  // run synchronously, or a promise while it or a dependency waits on top-level await. Re-entered
+  // through an import cycle, a module's partially evaluated exports stand in.
+  function evaluate(record) {
+    if (record.status === 'evaluated') { return undefined; }
+    if (record.status === 'errored') { throw record.error; }
+    if (record.status === 'evaluating') { return record.promise || undefined; }
+    record.status = 'evaluating';
+    var waits = [];
     try {
-      return instantiate(key, spec, importer.key, importer.stack).promise;
+      for (var i = 0; i < record.specs.length; i++) {
+        var pending = evaluate(record.deps[record.specs[i]]);
+        if (pending) { waits.push(pending); }
+      }
+      if (!waits.length && !record.async) {
+        runBody(record);
+        record.status = 'evaluated';
+        return undefined;
+      }
     } catch (e) {
-      return Promise.reject(e);
+      record.status = 'errored';
+      record.error = e;
+      throw e;
     }
+    record.promise = Promise.all(waits).then(function () { return runBody(record); }).then(function () {
+      record.status = 'evaluated';
+    }, function (e) {
+      record.status = 'errored';
+      record.error = e;
+      throw e;
+    });
+    return record.promise;
   }
 
   // `import()`: settles with the namespace once the graph (including any top-level await) has
@@ -369,17 +453,34 @@ pub const RUNNER: &str = r#"
       var key = resolve(spec, referrer);
       // Volatile URLs (configureLoader) are re-fetched on every import.
       if (isVolatile(key)) { evict(key); }
-      var record = registry.get(key) || instantiate(key, spec, referrer, []);
-      return record.promise;
+      var record = link(key, spec, referrer, []);
+      var pending = evaluate(record);
+      return pending ? pending.then(function () { return record.exports; }) : Promise.resolve(record.exports);
     } catch (e) {
       return Promise.reject(e);
     }
   }
 
+  // `require()` of an ES module: the exports once the graph has evaluated synchronously, the
+  // evaluation promise while it settles, or 'async' (linked, nothing evaluated) for a graph with
+  // top-level await unless `allowAsync`.
+  function requireModule(spec, allowAsync) {
+    var record = link(resolve(spec, null), spec, null, []);
+    if (record.status === 'errored') { throw record.error; }
+    if (!allowAsync && hasTopLevelAwait(record, [])) { return 'async'; }
+    return evaluate(record) || record.exports;
+  }
+
+  // The exports of a module that may still be evaluating (createPumpingRequire's 'return-pending').
+  function namespaceOf(spec) {
+    var record = registry.get(resolve(spec, null));
+    return record ? record.exports : undefined;
+  }
+
   function runEntry(key) {
     var promise;
     try {
-      promise = (registry.get(key) || instantiate(key, key, null, [])).promise;
+      promise = evaluate(link(key, key, null, [])) || Promise.resolve();
     } catch (e) {
       promise = Promise.reject(e);
     }
@@ -415,7 +516,13 @@ pub const RUNNER: &str = r#"
   };
 
   Object.defineProperty(g, '__nsEsmRunner', {
-    value: Object.freeze({ runEntry: runEntry, importModule: dynamicImport }),
+    value: Object.freeze({
+      runEntry: runEntry,
+      importModule: dynamicImport,
+      requireModule: requireModule,
+      namespaceOf: namespaceOf,
+      evict: function (spec) { return evict(resolve(spec, null)); }
+    }),
     configurable: true
   });
 })(globalThis);
@@ -427,18 +534,32 @@ mod tests {
     use super::transform;
 
     #[test]
-    fn exports_are_getters_hoisted_above_awaited_imports() {
+    fn exports_are_getters_hoisted_above_imports() {
         let out = transform(
-            "import d, { a } from './dep.mjs';\nexport let n = a;\nexport default d;\nexport * from './star.mjs';",
+            "import './z.mjs';\nimport d, { a } from './dep.mjs';\nexport let n = a;\nexport default d;\nexport * from './star.mjs';",
             "C:/app/main.mjs",
         )
         .unwrap();
-        assert_eq!(out.deps, vec!["./dep.mjs".to_string(), "./star.mjs".to_string()]);
-        assert!(out.code.starts_with("(async function (__vite_ssr_exports__"), "{}", out.code);
+        assert_eq!(out.deps, vec!["./z.mjs".to_string(), "./dep.mjs".to_string(), "./star.mjs".to_string()]);
+        assert!(!out.has_tla);
+        assert!(out.code.starts_with("(function (__vite_ssr_exports__"), "{}", out.code);
         let getter = out.code.find("Object.defineProperty(__vite_ssr_exports__, \"n\"").unwrap();
-        let import = out.code.find("await __vite_ssr_import__(\"./dep.mjs\"").unwrap();
+        let import = out.code.find("__vite_ssr_import__(\"./dep.mjs\"").unwrap();
         assert!(getter < import, "{}", out.code);
+        assert!(!out.code.contains("await"), "{}", out.code);
         assert!(out.code.contains("__vite_ssr_exportAll__("), "{}", out.code);
+    }
+
+    #[test]
+    fn only_top_level_await_makes_the_wrapper_async() {
+        for source in ["await 1;", "for await (const x of []) {}", "await using x = null;", "if (a) { await b; }", "class C { [await k]() {} }"] {
+            let out = transform(source, "k").unwrap();
+            assert!(out.has_tla && out.code.starts_with("(async function "), "{source}");
+        }
+        for source in ["async function f() { await 1; }", "const g = async () => { for await (const x of []) {} };", "const o = { async m() { await 1; } };"] {
+            let out = transform(source, "k").unwrap();
+            assert!(!out.has_tla && out.code.starts_with("(function "), "{source}");
+        }
     }
 
     #[test]

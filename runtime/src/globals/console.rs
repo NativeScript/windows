@@ -362,7 +362,7 @@ fn handle_item_log(
 /// whose slot 0 holds a non-External value (SMI, backing-store pointer, …)
 /// never cause a BadType panic.
 #[cfg(feature = "classic")]
-fn winrt_type_name_from_object(
+pub(crate) fn winrt_type_name_from_object(
     scope: &mut v8::PinScope<'_, '_>,
     obj: v8::Local<v8::Object>,
 ) -> Option<String> {
@@ -474,6 +474,34 @@ pub(crate) fn report_event(message: &str, event_type: REPORT_EVENT_TYPE) {
     }
 }
 
+/// `args[start..]` as one console line, through builtins.js's `format` (the formatter `ns:util`
+/// exports), falling back to the native item formatter before it's installed.
+#[cfg(feature = "classic")]
+fn format_args(scope: &mut v8::PinScope<'_, '_>, args: &v8::FunctionCallbackArguments, start: i32) -> String {
+    let len = args.length();
+    if start >= len {
+        return String::new();
+    }
+    let formatted = (|| {
+        let global = scope.get_current_context().global(scope);
+        let key = v8::String::new(scope, "__nsFormat")?;
+        let format = v8::Local::<v8::Function>::try_from(global.get(scope, key.into())?).ok()?;
+        let argv: Vec<v8::Local<v8::Value>> = (start..len).map(|i| args.get(i)).collect();
+        v8::tc_scope!(tc, scope);
+        let recv = v8::undefined(tc).into();
+        let result = format.call(tc, recv, &argv)?;
+        Some(result.to_rust_string_lossy(tc))
+    })();
+    if let Some(text) = formatted {
+        return text;
+    }
+    let mut out = String::new();
+    for i in start..len {
+        handle_item_log(scope, args.get(i), &mut out, i == len - 1, false);
+    }
+    out
+}
+
 #[cfg(feature = "classic")]
 pub(crate) fn handle_console_log(
     scope: &mut v8::PinScope<'_, '_>,
@@ -481,16 +509,7 @@ pub(crate) fn handle_console_log(
     _retval: v8::ReturnValue,
 ) {
     let mut value = String::from("[INFO] ");
-    let length = args.length() as usize;
-    for i in 0..length {
-        handle_item_log(
-            scope,
-            args.get(i as c_int),
-            &mut value,
-            i == length.saturating_sub(1),
-            false,
-        );
-    }
+    value.push_str(&format_args(scope, &args, 0));
     value.push('\n');
     write_console(&value);
 }
@@ -502,16 +521,7 @@ pub(crate) fn handle_console_warn(
     _retval: v8::ReturnValue,
 ) {
     let mut value = String::from("[WARN] ");
-    let length = args.length() as usize;
-    for i in 0..length {
-        handle_item_log(
-            scope,
-            args.get(i as c_int),
-            &mut value,
-            i == length.saturating_sub(1),
-            false,
-        );
-    }
+    value.push_str(&format_args(scope, &args, 0));
     value.push('\n');
     write_console(&value);
 }
@@ -523,70 +533,9 @@ pub(crate) fn handle_console_error(
     _retval: v8::ReturnValue,
 ) {
     let mut value = String::from("[ERROR] ");
-    let length = args.length() as usize;
-    let mut printed_stack = false;
-
-    for i in 0..length {
-        let is_last = i == length.saturating_sub(1);
-        let arg = args.get(i as c_int);
-
-        let used_stack = 'stack: {
-            if !arg.is_object() {
-                break 'stack false;
-            }
-            let Ok(obj) = v8::Local::<v8::Object>::try_from(arg) else {
-                break 'stack false;
-            };
-            let Some(key) = v8::String::new(scope, "stack") else {
-                break 'stack false;
-            };
-            v8::tc_scope!(tc, scope);
-            let Some(stack_val) = obj.get(tc, key.into()) else {
-                break 'stack false;
-            };
-            if tc.has_caught() || !stack_val.is_string() {
-                break 'stack false;
-            }
-
-            // Prefer remapped stack if JS-side remapper is present: global.__ns_remapStack
-            let stack_str = stack_val.to_rust_string_lossy(tc);
-            let remapped_opt = (|| {
-                // Get current context and global object from the TryCatch scope
-                let context = tc.get_current_context();
-                let global = context.global(tc);
-                let remap_key = v8::String::new(tc, "__ns_remapStack")?;
-                let remap_val = global.get(tc, remap_key.into())?;
-                if !remap_val.is_function() {
-                    return None;
-                }
-                let func = v8::Local::<v8::Function>::try_from(remap_val).ok()?;
-                let arg = v8::String::new(tc, &stack_str)?.into();
-                let this = global.into();
-                let result = func.call(tc, this, &[arg])?;
-                if result.is_string() {
-                    Some(result.to_rust_string_lossy(tc))
-                } else {
-                    None
-                }
-            })();
-
-            if let Some(r) = remapped_opt {
-                value.push_str(&r);
-            } else {
-                value.push_str(&stack_str);
-            }
-            if !is_last {
-                value.push(' ');
-            }
-            true
-        };
-
-        if used_stack {
-            printed_stack = true;
-        } else {
-            handle_item_log(scope, arg, &mut value, is_last, false);
-        }
-    }
+    // An Error argument prints its own (remapped) stack; otherwise the call site is appended.
+    let printed_stack = (0..args.length()).any(|i| args.get(i).is_native_error());
+    value.push_str(&format_args(scope, &args, 0));
 
     if !printed_stack {
         if let Some(stack) = v8::StackTrace::current_stack_trace(scope, 3) {
@@ -637,19 +586,10 @@ pub(crate) fn handle_console_trace(
     _retval: v8::ReturnValue,
 ) {
     let mut value = String::from("[TRACE] ");
-    let length = args.length() as usize;
-    if length == 0 {
+    if args.length() == 0 {
         value.push_str("Trace");
     } else {
-        for i in 0..length {
-            handle_item_log(
-                scope,
-                args.get(i as c_int),
-                &mut value,
-                i == length.saturating_sub(1),
-                false,
-            );
-        }
+        value.push_str(&format_args(scope, &args, 0));
     }
 
     if let Some(stack) = v8::StackTrace::current_stack_trace(scope, 10) {
@@ -691,16 +631,7 @@ pub(crate) fn handle_console_assert(
     let mut value = String::from("[ERROR] Assertion failed");
     if args.length() > 1 {
         value.push_str(": ");
-        let length = args.length() as usize;
-        for i in 1..length {
-            handle_item_log(
-                scope,
-                args.get(i as c_int),
-                &mut value,
-                i == length.saturating_sub(1),
-                false,
-            );
-        }
+        value.push_str(&format_args(scope, &args, 1));
     } else {
         value.push_str(": console.assert");
     }
@@ -792,22 +723,14 @@ pub(crate) fn handle_console_time_log(
     });
 }
 
-/// Format args[start..] into a space-separated string for timeEnd/timeLog extras.
+/// Format args[start..] for timeEnd/timeLog extras.
 #[cfg(feature = "classic")]
 fn format_extra_args(
     scope: &mut v8::PinScope<'_, '_>,
     args: &v8::FunctionCallbackArguments,
     start: i32,
 ) -> String {
-    let len = args.length();
-    if start >= len {
-        return String::new();
-    }
-    let mut out = String::new();
-    for i in start..len {
-        handle_item_log(scope, args.get(i), &mut out, i == len - 1, false);
-    }
-    out
+    format_args(scope, args, start)
 }
 
 #[cfg(feature = "classic")]

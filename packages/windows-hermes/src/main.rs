@@ -35,6 +35,11 @@ fn main() {
             eprintln!("install_globals failed: {e}");
             std::process::exit(1);
         }
+        // CommonJS natives for the prelude's require shim, rooted at the working directory.
+        let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Err(e) = runtime::napi_engine::module_natives::install_module_natives(&env, &cwd) {
+            eprintln!("module natives install failed: {e}");
+        }
         match runtime::napi_engine::ns_proxy::create_namespace_proxy(&env, "Windows") {
             Ok(windows_ns) => {
                 if let Ok(mut global) = env.get_global() {
@@ -49,12 +54,13 @@ fn main() {
 
         // The full WinRT runtime running on standalone Hermes (no Node/Bun/Deno).
         let _ = run_script(&env, ns_windows_common::url_polyfill::POLYFILL); // URL/URLSearchParams
-        // Before the prelude, which builds `__nsModuleBuiltin` over the runner's natives.
+        // Before the prelude, whose builtins.js wraps the runner's natives.
         if let Err(e) = runtime::napi_engine::module_runner::install(&env, eval_for_modules) {
             eprintln!("module runner install failed: {e}");
         }
         let _ = run_script(&env, ns_windows_common::prelude::PRELUDE); // queueMicrotask + NSWinRT
-        let drain = || drain_microtasks(env_raw);
+        runtime::napi_engine::event_loop::set_microtask_drain(move || drain_microtasks(env_raw));
+        let drain = || runtime::napi_engine::event_loop::drain_microtasks();
 
         // App mode: `nativescript-windows <script.js>`: run the script, then drive the event
         // loop (timers, WinRT async completions, microtasks) until the app goes idle.

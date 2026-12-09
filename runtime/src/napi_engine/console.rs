@@ -148,7 +148,7 @@ fn current_stack(env: &Env) -> Option<String> {
 
 /// WinRT type name from a native proxy: unwraps the `DeclarationFFI` via `napi_unwrap`, checking
 /// the instance itself, then its constructor, then the constructor's prototype.
-fn winrt_type_name_from_object(env: &Env, obj: &JsUnknown) -> Option<String> {
+pub(crate) fn winrt_type_name_from_object(env: &Env, obj: &JsUnknown) -> Option<String> {
     if let Some(name) = winrt_name_from_wrap(env, obj) {
         return Some(name);
     }
@@ -453,7 +453,28 @@ pub fn format_item(env: &Env, item: &JsUnknown, output: &mut String, is_last: bo
     }
 }
 
-fn format_args(env: &Env, ctx: &CallContext, start: usize, output: &mut String) {
+/// `args[start..]` through builtins.js's `format` (the formatter `ns:util` exports), once it's
+/// installed.
+fn format_with_js(env: &Env, ctx: &CallContext, start: usize) -> Option<String> {
+    let global = env.get_global().ok()?;
+    let format: JsUnknown = global.get_named_property("__nsFormat").ok()?;
+    if format.get_type().ok()? != ValueType::Function {
+        return None;
+    }
+    let format: napi::JsFunction = unsafe { format.cast() };
+    let args: Vec<JsUnknown> = (start..ctx.length).filter_map(|i| ctx.get::<JsUnknown>(i).ok()).collect();
+    let result = format.call(None, &args).map_err(|_| clear_pending_exception(env)).ok()?;
+    Some(js_to_rust_string(env, &result))
+}
+
+pub(crate) fn format_args(env: &Env, ctx: &CallContext, start: usize, output: &mut String) {
+    if start >= ctx.length {
+        return;
+    }
+    if let Some(text) = format_with_js(env, ctx, start) {
+        output.push_str(&text);
+        return;
+    }
     let length = ctx.length;
     for i in start..length {
         if let Ok(v) = ctx.get::<JsUnknown>(i) {
@@ -497,54 +518,15 @@ pub fn install_console_formatters(env: &Env, console: &mut JsObject) -> napi::Re
     let error = env.create_function_from_closure("error", |ctx: CallContext| {
         let env = &ctx.env;
         let mut value = String::from("[ERROR] ");
-        let length = ctx.length;
-        let mut printed_stack = false;
-        for i in 0..length {
-            let is_last = i == length.saturating_sub(1);
-            let Ok(arg) = ctx.get::<JsUnknown>(i) else {
-                continue;
-            };
-            // Prefer an Error's own stack (remapped via __ns_remapStack when present).
-            let used_stack = (|| -> Option<()> {
-                if !matches!(arg.get_type(), Ok(ValueType::Object)) {
-                    return None;
-                }
-                let stack_val = get_prop(env, &arg, "stack").ok()??;
-                if !matches!(stack_val.get_type(), Ok(ValueType::String)) {
-                    return None;
-                }
-                let stack_str = js_to_rust_string(env, &stack_val);
-                let remapped = (|| -> Option<String> {
-                    let global = env.get_global().ok()?;
-                    let remap: JsUnknown = global.get_named_property("__ns_remapStack").ok()?;
-                    if !matches!(remap.get_type(), Ok(ValueType::Function)) {
-                        return None;
-                    }
-                    let f: napi::JsFunction = unsafe { remap.cast() };
-                    let arg_js = env.create_string(&stack_str).ok()?;
-                    let ret = f
-                        .call(None, &[arg_js])
-                        .map_err(|_| clear_pending_exception(env))
-                        .ok()?;
-                    if matches!(ret.get_type(), Ok(ValueType::String)) {
-                        Some(js_to_rust_string(env, &ret))
-                    } else {
-                        None
-                    }
-                })();
-                value.push_str(&remapped.unwrap_or(stack_str));
-                if !is_last {
-                    value.push(' ');
-                }
-                Some(())
-            })()
-            .is_some();
-            if used_stack {
-                printed_stack = true;
-            } else {
-                format_item(env, &arg, &mut value, is_last, false);
-            }
-        }
+        // An Error argument prints its own (remapped) stack; otherwise the call site is appended.
+        let printed_stack = (0..ctx.length).any(|i| {
+            ctx.get::<JsUnknown>(i).is_ok_and(|arg| {
+                let mut is_error = false;
+                unsafe { napi::sys::napi_is_error(env.raw(), napi::NapiRaw::raw(&arg), &mut is_error) };
+                is_error
+            })
+        });
+        format_args(env, &ctx, 0, &mut value);
         if !printed_stack {
             if let Some(stack) = current_stack(env) {
                 if let Some(first) = stack.lines().next() {

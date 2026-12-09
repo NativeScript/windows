@@ -63,7 +63,8 @@ pub extern "C" fn runtime_init(app_root: *const c_char) -> i64 {
         if host_abi::initialize_runtime(&env, &app_root).is_err() {
             return 0;
         }
-        // Before the prelude, which builds `__nsModuleBuiltin` over these.
+        runtime::napi_engine::event_loop::set_microtask_drain(move || host::drain_microtasks(raw));
+        // Before the prelude, whose builtins.js wraps these natives.
         if let Err(e) = crate::esm::install_ns_module(&env) {
             runtime::store_last_js_error(format!("[ns:module] {e}"));
         }
@@ -135,7 +136,7 @@ pub extern "C" fn runtime_pump_timers() {
     let _ = std::panic::catch_unwind(|| unsafe {
         if let Some(raw) = host_env() {
             let env = Env::from_raw(raw as napi::sys::napi_env);
-            let mut drain = || host::drain_microtasks(raw);
+            let mut drain = || runtime::napi_engine::event_loop::drain_microtasks();
             host_abi::pump_once(&env, &mut drain);
         }
     });

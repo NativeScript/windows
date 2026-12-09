@@ -494,3 +494,59 @@ fn legacy_dynamic_import_uses_the_module_loader() {
     let css = await_js(&mut runtime, &format!("NSWinRT.dynamicImport('{o}/remote/style.css')"));
     assert!(css.starts_with("err:"), "{css}");
 }
+
+#[test]
+fn configure_loader_validation_messages() {
+    let mut runtime = Runtime::new(".");
+    runtime.register_delegate_isolate_ptr();
+    let cases: &[(&str, &str)] = &[
+        ("null", "configureLoader expects a config object"),
+        ("{ bogus: 1 }", "configureLoader: unknown option 'bogus'"),
+        ("{ volatilePatterns: 'x' }", "configureLoader: volatilePatterns must be an array of strings"),
+        ("{ volatilePatterns: ['a', 2] }", "configureLoader: volatilePatterns[1] must be a string"),
+        ("{ canonicalization: [] }", "configureLoader: canonicalization must be an object"),
+        ("{ canonicalization: { stripParams: 't' } }", "configureLoader: canonicalization.stripParams must be an array of strings"),
+        ("{ canonicalization: { stripParams: [1] } }", "configureLoader: canonicalization.stripParams[0] must be a string"),
+        ("{ importMap: 5 }", "configureLoader: importMap must be an object or a JSON string"),
+        ("{ importMap: '' }", "configureLoader: importMap must be an object or a JSON string"),
+        ("{ importMap: '[1]' }", "configureLoader: an import map must be a JSON object"),
+        ("{ importMap: { other: {} } }", "configureLoader: unsupported import-map section 'other'; only \"imports\" and \"scopes\" are supported"),
+        ("{ importMap: { imports: [] } }", "configureLoader: the \"imports\" section must be an object"),
+        ("{ importMap: { scopes: 1 } }", "configureLoader: the \"scopes\" section must be an object"),
+        ("{ importMap: { scopes: { '': {} } } }", "configureLoader: scopes: a scope key must not be empty"),
+        ("{ importMap: { scopes: { 'http://h/': 1 } } }", "configureLoader: scopes: the map for scope 'http://h/' must be an object"),
+        ("{ importMap: { imports: { '': 'x' } } }", "configureLoader: imports: a specifier key must not be empty"),
+        ("{ importMap: { imports: { a: 1 } } }", "configureLoader: imports: the target for 'a' must be a string"),
+        ("{ importMap: { imports: { a: '' } } }", "configureLoader: imports: the target for 'a' must not be empty"),
+        (
+            "{ importMap: { scopes: { 'http://h/': { 'p/': 'http://h/p' } } } }",
+            "configureLoader: scope 'http://h/': the target for 'p/' must end with '/' because the specifier key does",
+        ),
+    ];
+    for (config, want) in cases {
+        let got = eval(
+            &mut runtime,
+            &format!("try {{ require('ns:module').configureLoader({config}); 'no-throw' }} catch (e) {{ e.name + ':' + e.message }}"),
+        );
+        assert_eq!(got, format!("TypeError:{want}"), "{config}");
+    }
+    let bad_json = eval(
+        &mut runtime,
+        "try { require('ns:module').configureLoader({ importMap: '{' }); 'no-throw' } catch (e) { e.message }",
+    );
+    assert!(bad_json.starts_with("configureLoader: an import map must be valid JSON: "), "{bad_json}");
+    assert_eq!(
+        eval(
+            &mut runtime,
+            "require('ns:module').configureLoader({ importMap: '{\"imports\":{\"a\":\"http://h/a.js\"}}', volatilePatterns: undefined }); 'ok'"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        eval(
+            &mut runtime,
+            "try { require('ns:module').setHttpCacheEnabled('yes'); 'no-throw' } catch (e) { e.name + ':' + e.message }"
+        ),
+        "TypeError:setHttpCacheEnabled expects a boolean"
+    );
+}
