@@ -275,6 +275,25 @@ fn http_module_graph_import_map_invalidation_and_ns_module() {
 }
 
 #[test]
+fn node_module_builtin() {
+    let server = TestServer::start();
+    let o = server.origin.clone();
+    // the prelude @nativescript/vite emits
+    server.route(
+        "/ns/m/chunk.js",
+        "text/javascript",
+        "import { createRequire as __nsCreateRequire } from \"node:module\";const require = __nsCreateRequire(\"app:///\");\nimport nodeModule from 'node:module';\nexport const ok = typeof require + (nodeModule.createRequire === __nsCreateRequire);",
+    );
+    let mut runtime = Runtime::new(".");
+    runtime.register_delegate_isolate_ptr();
+    assert_eq!(await_js(&mut runtime, &format!("import('{o}/ns/m/chunk.js').then(m => m.ok)")), "ok:functiontrue");
+    assert_eq!(
+        eval(&mut runtime, "String(require('node:module').createRequire === require('ns:module').createRequire)"),
+        "true"
+    );
+}
+
+#[test]
 fn http_import_failures_reject_with_the_cause() {
     let server = TestServer::start();
     let o = server.origin.clone();
