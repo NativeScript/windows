@@ -57,6 +57,8 @@ fn main() {
         // attached; drop it so install_globals's install-if-missing check installs the
         // runtime's real console instead.
         let _ = run_script(&env, "delete globalThis.console;");
+        // createPumpingRequire refuses top-level-await graphs: microtasks only drain on return.
+        let _ = run_script(&env, "globalThis.__nsMicrotasksDrainOnReturn = true;");
         if let Err(e) = runtime::napi_engine::globals::install_globals(&env) {
             eprintln!("install_globals failed: {e}");
             std::process::exit(1);

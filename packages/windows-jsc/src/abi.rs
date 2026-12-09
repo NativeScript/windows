@@ -60,6 +60,8 @@ pub extern "C" fn runtime_init(app_root: *const c_char) -> i64 {
         // attached; drop it so initialize_runtime's install-if-missing check installs the
         // runtime's real console instead.
         let _ = host::run_script_checked(raw, "delete globalThis.console;");
+        // createPumpingRequire refuses top-level-await graphs: microtasks only drain on return.
+        let _ = host::run_script_checked(raw, "globalThis.__nsMicrotasksDrainOnReturn = true;");
         if host_abi::initialize_runtime(&env, &app_root).is_err() {
             return 0;
         }

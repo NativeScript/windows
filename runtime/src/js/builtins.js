@@ -629,10 +629,20 @@
     return new ErrorCtor("createPumpingRequire cannot settle module graph '" + path + "' from inside a microtask (after an await or inside a promise callback): the event loop cannot be pumped re-entrantly. Call it from a task context, or use import().");
   }
 
+  // Set by the JavaScriptCore host, whose microtasks only drain when the outermost call returns.
+  function microtasksDrainOnReturn() {
+    return g.__nsMicrotasksDrainOnReturn === true;
+  }
+
+  function jscRefusal(path) {
+    return new ErrorCtor("createPumpingRequire cannot settle module graph '" + path + "' on JavaScriptCore: its microtask queue only drains when the outermost call returns, so the graph cannot be pumped in place. Use import() instead.");
+  }
+
   function requireEsm(path, pumping) {
     var result = loadForRequire(path, false);
     if (result === 'async') {
       if (!pumping) { throw asyncGraphRefusal(path); }
+      if (microtasksDrainOnReturn()) { throw jscRefusal(path); }
       if (insideMicrotask()) { throw microtaskRefusal(path); }
       result = loadForRequire(path, true);
     }
@@ -647,6 +657,7 @@
         state.value = e;
       });
       runLoopTurn(false, false);
+      if (!state.done && microtasksDrainOnReturn()) { throw jscRefusal(path); }
       if (!state.done && insideMicrotask()) { throw microtaskRefusal(path); }
       var end = Date.now() + pumping.deadlineSeconds * 1000;
       while (!state.done && Date.now() < end) { runLoopTurn(true, pumping.pumpRunLoop); }

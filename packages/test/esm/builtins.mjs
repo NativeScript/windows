@@ -50,20 +50,27 @@ check('bad label', message(function () { new TextDecoder('latin2'); }), 'RangeEr
 check('fatal', message(function () { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xc3])); }),
   'TypeError: The encoded data was not valid');
 
+// JavaScriptCore refuses pumping a top-level-await graph before evaluating it.
+var jsc = globalThis.__nsMicrotasksDrainOnReturn === true;
+var JSC_REFUSAL = 'on JavaScriptCore: its microtask queue only drains when the outermost call returns';
 var pumped = await new Promise(function (resolve) {
   setTimeout(function () {
     try { resolve(createPumpingRequire(import.meta.url)('./builtins-tla.mjs').late); }
     catch (e) { resolve(e.message); }
   }, 0);
 });
-check('createPumpingRequire', pumped, 'after-timer');
+if (jsc) {
+  check('createPumpingRequire refused on JavaScriptCore', pumped.indexOf(JSC_REFUSAL) > 0 && !globalThis.__smokeTlaStarted, true);
+} else {
+  check('createPumpingRequire', pumped, 'after-timer');
+}
 
 var plain = __nsCreateRequire(import.meta.url);
 check('require refuses top-level await before evaluating',
   message(function () { plain('./builtins-hang.mjs'); }).indexOf('the module graph contains top-level await') > 0 && !globalThis.__smokeTlaRan, true);
 var inMicrotask = await Promise.resolve().then(function () {
   return [plain('./builtins-sync.mjs').sync,
-    message(function () { createPumpingRequire(import.meta.url)('./builtins-hang.mjs'); }).indexOf('from inside a microtask') > 0,
+    message(function () { createPumpingRequire(import.meta.url)('./builtins-hang.mjs'); }).indexOf(jsc ? JSC_REFUSAL : 'from inside a microtask') > 0,
     !globalThis.__smokeTlaRan].join('|');
 });
 check('sync graph inside a microtask', inMicrotask, 'sync-graph|true|true');
@@ -72,9 +79,10 @@ var timedOut = await new Promise(function (resolve) {
     resolve(message(function () { createPumpingRequire(import.meta.url, { deadlineSeconds: 0.05 })('./builtins-hang.mjs'); }));
   }, 0);
 });
-check('pumping timeout', timedOut.indexOf('Top-level await timed out for ES module') >= 0 && globalThis.__smokeTlaRan === 1, true);
+check('pumping timeout', timedOut.indexOf(jsc ? JSC_REFUSAL : 'Top-level await timed out for ES module') >= 0 &&
+  globalThis.__smokeTlaRan === (jsc ? undefined : 1), true);
 import('./builtins-hang.mjs');
 await Promise.resolve();
-check('timeout evicts the module', globalThis.__smokeTlaRan, 2);
+check('timeout evicts the module', globalThis.__smokeTlaRan, jsc ? 1 : 2);
 
 console.log(failures === 0 ? 'builtins: ok' : 'builtins: FAILED');
