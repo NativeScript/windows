@@ -37,7 +37,7 @@ static void OnV8OOMError(const char* location, const v8::OOMDetails& details) {
 
 // ES module loader. Node-API has no module surface, so module records are compiled, linked and
 // evaluated here against V8 directly. Resolution, source loading (files, the sealed app.nsbundle,
-// HTTP dev-server modules, the `ns:module` builtin) and error text come from windows-v8's
+// HTTP dev-server modules, the `ns:` / `node:` builtins) and error text come from windows-v8's
 // src/esm.rs, which forwards to the classic runtime's loader so both engines resolve a graph the
 // same way. Strings returned by the ns_esm_* callbacks are freed with ns_esm_free.
 extern "C" char* ns_esm_resolve(const char* spec, const char* referrer);
@@ -204,7 +204,8 @@ void InitImportMeta(v8::Local<v8::Context> ctx, v8::Local<v8::Module> module,
     auto set = [&](const char* name, const std::string& value) {
         (void)meta->CreateDataProperty(ctx, Str(iso, name), Str(iso, value)).FromMaybe(false);
     };
-    if (key.rfind("http://", 0) == 0 || key.rfind("https://", 0) == 0 || key == "ns:module") {
+    if (key.rfind("http://", 0) == 0 || key.rfind("https://", 0) == 0 || key.rfind("ns:", 0) == 0 ||
+        key.rfind("node:", 0) == 0) {
         set("url", key);
         return;
     }
@@ -490,6 +491,19 @@ napi_status js_run_module(napi_env env, const char* source, const char* key) {
 // already linked keep the old record. Returns 1 when a record was removed.
 int js_esm_evict(const char* key) {
     return key && esm::Evict(key) ? 1 : 0;
+}
+
+// The namespace of a registered (instantiated) module, which may still be evaluating; NULL when
+// there is none. Called from a napi callback, so the handle lands in its scope.
+napi_status js_esm_namespace(napi_env env, const char* key, napi_value* result) {
+    if (!env || !key || !result) return napi_invalid_arg;
+    *result = nullptr;
+    auto it = esm::g_registry.find(key);
+    if (it == esm::g_registry.end()) return napi_ok;
+    v8::Local<v8::Module> module = it->second.Get(env->isolate);
+    if (module->GetStatus() < v8::Module::kInstantiated) return napi_ok;
+    *result = v8impl::JsValueFromV8LocalValue(module->GetModuleNamespace());
+    return napi_ok;
 }
 
 // Calls `visit(key, user)` for every registered module.

@@ -1285,91 +1285,6 @@ const HELPER_SOURCE: &str = concat!(r#"
                 };
             }
 
-            // WHATWG TextEncoder/TextDecoder (UTF-8), which the iOS/Android runtimes provide natively
-            // and bundled libraries assume exist.
-            if (typeof globalThis.TextEncoder !== 'function') {
-                var TextEncoder = function TextEncoder() {};
-                TextEncoder.prototype.encoding = 'utf-8';
-                TextEncoder.prototype.encodeInto = function (input, dest) {
-                    var s = String(input), read = 0, written = 0, n = dest.length;
-                    for (var i = 0; i < s.length; i++) {
-                        var c = s.charCodeAt(i), units = 1;
-                        if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
-                            var d = s.charCodeAt(i + 1);
-                            if (d >= 0xdc00 && d <= 0xdfff) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); units = 2; }
-                        }
-                        if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd; // lone surrogate
-                        var len = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
-                        if (written + len > n) break;
-                        if (len === 1) dest[written++] = c;
-                        else if (len === 2) { dest[written++] = 0xc0 | (c >> 6); dest[written++] = 0x80 | (c & 63); }
-                        else if (len === 3) { dest[written++] = 0xe0 | (c >> 12); dest[written++] = 0x80 | ((c >> 6) & 63); dest[written++] = 0x80 | (c & 63); }
-                        else { dest[written++] = 0xf0 | (c >> 18); dest[written++] = 0x80 | ((c >> 12) & 63); dest[written++] = 0x80 | ((c >> 6) & 63); dest[written++] = 0x80 | (c & 63); }
-                        read += units;
-                        i += units - 1;
-                    }
-                    return { read: read, written: written };
-                };
-                TextEncoder.prototype.encode = function (input) {
-                    var s = input === undefined ? '' : String(input);
-                    var buf = new Uint8Array(s.length * 3);
-                    return buf.slice(0, this.encodeInto(s, buf).written);
-                };
-                globalThis.TextEncoder = TextEncoder;
-            }
-            if (typeof globalThis.TextDecoder !== 'function') {
-                var TextDecoder = function TextDecoder(label, options) {
-                    var enc = label === undefined ? 'utf-8' : String(label).trim().toLowerCase();
-                    if (enc !== 'utf-8' && enc !== 'utf8' && enc !== 'unicode-1-1-utf-8') {
-                        throw new RangeError('TextDecoder: unsupported encoding "' + label + '" (only utf-8 is available)');
-                    }
-                    this.encoding = 'utf-8';
-                    this.fatal = !!(options && options.fatal);
-                    this.ignoreBOM = !!(options && options.ignoreBOM);
-                    this._pending = null;
-                    this._bomSeen = false;
-                };
-                TextDecoder.prototype.decode = function (input, options) {
-                    var bytes = input === undefined ? new Uint8Array(0)
-                        : input instanceof ArrayBuffer ? new Uint8Array(input)
-                        : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-                    if (this._pending) {
-                        var joined = new Uint8Array(this._pending.length + bytes.length);
-                        joined.set(this._pending); joined.set(bytes, this._pending.length);
-                        bytes = joined; this._pending = null;
-                    }
-                    var stream = !!(options && options.stream), out = '', chunk = [], i = 0, n = bytes.length;
-                    var fatal = this.fatal;
-                    function bad() { if (fatal) throw new TypeError('TextDecoder: invalid utf-8'); chunk.push(0xfffd); }
-                    while (i < n) {
-                        var b = bytes[i], need = b < 0x80 ? 0 : (b & 0xe0) === 0xc0 ? 1 : (b & 0xf0) === 0xe0 ? 2 : (b & 0xf8) === 0xf0 ? 3 : -1;
-                        if (need < 0) { bad(); i++; continue; }
-                        if (i + need >= n + (need ? 0 : 1)) {
-                            if (stream) { this._pending = bytes.slice(i); break; }
-                            bad(); break;
-                        }
-                        var c = need === 0 ? b : b & (0x3f >> need), ok = true;
-                        for (var k = 1; k <= need; k++) {
-                            var cb = bytes[i + k];
-                            if ((cb & 0xc0) !== 0x80) { ok = false; break; }
-                            c = (c << 6) | (cb & 63);
-                        }
-                        if (!ok || (need === 1 && c < 0x80) || (need === 2 && (c < 0x800 || (c >= 0xd800 && c <= 0xdfff))) || (need === 3 && (c < 0x10000 || c > 0x10ffff))) {
-                            bad(); i++; continue;
-                        }
-                        i += need + 1;
-                        if (c === 0xfeff && !this.ignoreBOM && !this._bomSeen && out.length === 0 && chunk.length === 0) { this._bomSeen = true; continue; }
-                        this._bomSeen = true;
-                        if (c > 0xffff) { c -= 0x10000; chunk.push(0xd800 + (c >> 10), 0xdc00 + (c & 1023)); }
-                        else chunk.push(c);
-                        if (chunk.length > 8192) { out += String.fromCharCode.apply(null, chunk); chunk = []; }
-                    }
-                    if (!stream) this._bomSeen = false;
-                    return out + String.fromCharCode.apply(null, chunk);
-                };
-                globalThis.TextDecoder = TextDecoder;
-            }
-
             // WHATWG WebSocket over the native WinHTTP socket (runtime/src/websocket.rs). Events are
             // delivered on the JS thread by the runtime pump.
             if (typeof globalThis.WebSocket !== 'function' && typeof globalThis.__nsWebSocketOpen === 'function') {
@@ -2643,18 +2558,21 @@ include_str!("js/crypto.js"), r#"
                 return globalThis.__nsResolveModulePath(specifier, parent, appRoot);
             }
 
-            function makeRequire(callerFile) {
+            // `pumping` (createPumpingRequire's options) carries down the dependency tree.
+            function makeRequire(callerFile, pumping) {
                 return function require(specifier) {
-                    if (specifier === 'ns:module' && globalThis.__nsModuleBuiltin) return globalThis.__nsModuleBuiltin;
-                    if (specifier === 'node:module' && globalThis.__nsNodeModuleBuiltin) return globalThis.__nsNodeModuleBuiltin;
+                    if (typeof specifier !== 'string') throw globalThis.__nsInvalidRequireId(specifier);
+                    // `ns:` / `node:` are builtins before any file lookup (runtime/src/js/builtins.js).
+                    if (globalThis.__nsIsBuiltinSpecifier(specifier)) return globalThis.__nsRequireBuiltin(specifier);
                     // Node-API addons: `system_lib://name.node` (next to the app executable) or a
                     // path to a `.node` file.
-                    if (typeof specifier === 'string' && typeof globalThis.__nsLoadNativeAddon === 'function' &&
+                    if (typeof globalThis.__nsLoadNativeAddon === 'function' &&
                         (specifier.indexOf('system_lib://') === 0 || /\.node$/i.test(specifier))) {
                         return globalThis.__nsLoadNativeAddon(specifier, callerFile || '', globalThis.__nsAppRoot || '');
                     }
                     var resolved = resolveSpecifier(specifier, callerFile);
                     if (!resolved) throw new Error('Cannot find module: ' + specifier);
+                    if (/\.mjs$/i.test(resolved)) return globalThis.__nsRequireEsm(resolved, pumping || null);
 
                     var key = resolved.replace(/\\/g, '/').toLowerCase();
                     if (cjsCache.has(key)) return cjsCache.get(key).exports;
@@ -2675,7 +2593,7 @@ include_str!("js/crypto.js"), r#"
                         throw new Error('Failed to read module: ' + resolved);
 
                     var dirName = resolved.replace(/\//g, '\\').replace(/\\[^\\]*$/, '');
-                    var childRequire = makeRequire(resolved);
+                    var childRequire = makeRequire(resolved, pumping);
 
                     try {
                         var factory = new Function('module', 'exports', 'require', '__filename', '__dirname', content);
@@ -2689,51 +2607,9 @@ include_str!("js/crypto.js"), r#"
                 };
             }
 
-            globalThis.require = makeRequire(null);
-
-            function createRequire(filenameOrURL) {
-                var value = filenameOrURL && typeof filenameOrURL === 'object' ? filenameOrURL.href : filenameOrURL;
-                if (typeof value !== 'string') {
-                    throw new TypeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string.");
-                }
-                if (/^https?:/.test(value)) {
-                    throw new TypeError('createRequire() cannot take an http(s) URL (' + value + '): use import() for remote modules.');
-                }
-                if (value.indexOf('app:') === 0) {
-                    var appRoot = (globalThis.__nsAppRoot || '').replace(/[\\/]+$/, '');
-                    value = appRoot + '\\app\\' + value.replace(/^app:\/*/, '').replace(/\//g, '\\');
-                } else if (value.indexOf('file:') === 0) {
-                    value = decodeURIComponent(value.replace(/^file:\/\/(localhost)?/, '').replace(/[?#].*$/, '')).replace(/^\/([A-Za-z]:)/, '$1');
-                }
-                // a folder, as in Node
-                if (/[\\/]$/.test(value)) value += 'noop.js';
-                return makeRequire(value);
-            }
-
-            Object.defineProperty(globalThis, '__nsNodeModuleBuiltin', { value: Object.freeze({ createRequire: createRequire }), enumerable: false });
-
-            // The `ns:module` builtin (require/import/import()): the dev-loader control surface
-            // @nativescript/vite's HMR client drives, as on iOS/Android. Members are frozen and
-            // non-throwing to feature-detect.
-            if (!globalThis.__nsModuleBuiltin && typeof globalThis.__nsModuleConfigureLoader === 'function') {
-                var nsModule = {
-                    configureLoader: function configureLoader(config) {
-                        if (!config || typeof config !== 'object') throw new TypeError('configureLoader expects a config object');
-                        globalThis.__nsModuleConfigureLoader(JSON.stringify(config));
-                    },
-                    invalidateModules: function invalidateModules(urls) {
-                        return globalThis.__nsModuleInvalidate(urls);
-                    },
-                    getLoadedModuleUrls: function getLoadedModuleUrls() {
-                        return globalThis.__nsModuleLoadedUrls();
-                    },
-                    setDevBootComplete: function setDevBootComplete(done) {
-                        if (typeof globalThis.__nsModuleSetDevBootComplete === 'function') globalThis.__nsModuleSetDevBootComplete(!!done);
-                    },
-                    createRequire: createRequire,
-                };
-                Object.defineProperty(globalThis, '__nsModuleBuiltin', { value: Object.freeze(nsModule), enumerable: false });
-            }
+            globalThis.require = makeRequire(null, null);
+            // createRequire / createPumpingRequire (builtins.js) mint requires through this.
+            Object.defineProperty(globalThis, '__nsMakeRequire', { value: makeRequire, enumerable: false });
 
             // Top-level CJS globals for scripts executed outside a factory wrapper
             // (e.g., when the host calls runtime_runscript directly with a CJS file).
@@ -2767,7 +2643,89 @@ include_str!("js/crypto.js"), r#"
                 console.warn('WeakRef.clear() is non-standard and has been deprecated. It does nothing and the call can be safely removed.');
             };
         })();
-        "#);
+        "#, include_str!("js/builtins.js"));
+
+/// `__nsRunLoopTurn(pumpTasks, pumpRunLoop)`: drain microtasks and, for createPumpingRequire,
+/// one turn of the loop (timers, sockets, addon jobs, and Win32 messages with `pumpRunLoop`).
+pub(crate) fn handle_run_loop_turn(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let pump_tasks = args.get(0).boolean_value(scope);
+    let pump_run_loop = args.get(1).boolean_value(scope);
+    scope.perform_microtask_checkpoint();
+    if !pump_tasks {
+        return;
+    }
+    crate::timers::pump();
+    crate::node_api::drain();
+    if pump_run_loop {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    scope.perform_microtask_checkpoint();
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT};
+        MsgWaitForMultipleObjectsEx(None, 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+/// `ns:runtime` `setConfig`: returns the TypeError message, or undefined on success.
+pub(crate) fn handle_runtime_set_config(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let key = args.get(0).to_rust_string_lossy(scope);
+    let value = args.get(1);
+    let value = value.is_string().then(|| value.to_rust_string_lossy(scope));
+    let isolate = crate::DELEGATE_ISOLATE_PTR.with(|c| c.get()) as usize;
+    let from_worker = crate::worker_threads::is_worker_isolate(isolate);
+    if let Err(msg) = crate::runtime_config::set(&key, value.as_deref(), from_worker) {
+        if let Some(s) = v8::String::new(scope, &msg) {
+            rv.set(s.into());
+        }
+    }
+}
+
+/// `ns:runtime` `getConfig`: the value, or undefined for an unknown key.
+pub(crate) fn handle_runtime_get_config(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let key = args.get(0).to_rust_string_lossy(scope);
+    if let Some(s) = crate::runtime_config::get(&key).and_then(|v| v8::String::new(scope, &v)) {
+        rv.set(s.into());
+    }
+}
+
+/// `__nsDescribeNative(value)`: a short tag for native-backed objects (WinRT proxies, Externals),
+/// which `inspect` prints instead of walking into them.
+pub(crate) fn handle_describe_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let value = args.get(0);
+    let name = if let Ok(ext) = v8::Local::<v8::External>::try_from(value) {
+        Some(format!("External@0x{:x}", ext.value() as usize))
+    } else if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
+        crate::globals::console::winrt_type_name_from_object(scope, obj)
+    } else {
+        None
+    };
+    if let Some(s) = name.and_then(|n| v8::String::new(scope, &n)) {
+        rv.set(s.into());
+    }
+}
 
 /// Calls the .NET bridge with a JSON request string and returns the JSON
 /// response string.  Throws a JS error if the host is not initialised or the
@@ -4491,6 +4449,11 @@ pub(crate) fn init_async_helpers(
     register!("__nsModuleInvalidate", crate::handle_ns_module_invalidate);
     register!("__nsModuleLoadedUrls", crate::handle_ns_module_loaded_urls);
     register!("__nsModuleSetDevBootComplete", crate::handle_ns_module_set_dev_boot_complete);
+    register!("__nsEsmNamespace", crate::handle_esm_namespace);
+    register!("__nsRunLoopTurn", handle_run_loop_turn);
+    register!("__nsRuntimeSetConfig", handle_runtime_set_config);
+    register!("__nsRuntimeGetConfig", handle_runtime_get_config);
+    register!("__nsDescribeNative", handle_describe_native);
 
     // DevTools host hooks: allow JS to register domain dispatchers and
     // post events/timestamps to the DevTools server when enabled.
@@ -4523,6 +4486,7 @@ pub(crate) fn init_async_helpers(
     crate::dotnet::set_app_root(app_root);
 
     crate::globals::url::install_url_globals(scope);
+    crate::text_encoding_v8::install(scope, global);
 
     if let Some(src) = v8::String::new(scope, HELPER_SOURCE) {
         if let Some(script) = v8::Script::compile(scope, src, None) {

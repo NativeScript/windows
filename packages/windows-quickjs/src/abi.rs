@@ -63,7 +63,8 @@ pub extern "C" fn runtime_init(app_root: *const c_char) -> i64 {
             runtime::debug_output(&format!("[NativeScript] runtime_init: initialize_runtime() failed: {e}\n"));
             return 0;
         }
-        // Before the prelude, which builds `__nsModuleBuiltin` over the runner's natives.
+        runtime::napi_engine::event_loop::set_microtask_drain(move || shim::drain_microtasks(raw));
+        // Before the prelude, whose builtins.js wraps these natives.
         if let Err(e) = module_runner::install(&env, eval_for_modules) {
             runtime::store_last_js_error(format!("[module_runner] {e}"));
         }

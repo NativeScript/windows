@@ -143,15 +143,63 @@ pub(crate) fn is_volatile(url: &str) -> bool {
     VOCABULARY.with(|v| v.borrow().volatile_patterns.iter().any(|p| url.contains(p.as_str())))
 }
 
-fn string_map(value: &serde_json::Value, what: &str) -> Result<HashMap<String, String>, String> {
-    let obj = value.as_object().ok_or_else(|| format!("{what} must be an object"))?;
-    obj.iter()
-        .map(|(k, v)| {
-            v.as_str()
-                .map(|s| (k.clone(), s.to_string()))
-                .ok_or_else(|| format!("{what}: the value for '{k}' must be a string"))
-        })
-        .collect()
+/// One import-map section (`imports` or a scope's map); `label` prefixes its errors.
+fn specifier_map(obj: &serde_json::Map<String, serde_json::Value>, label: &str) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    for (key, target) in obj {
+        if key.is_empty() {
+            return Err(format!("{label}: a specifier key must not be empty"));
+        }
+        let target = target.as_str().ok_or_else(|| format!("{label}: the target for '{key}' must be a string"))?;
+        if target.is_empty() {
+            return Err(format!("{label}: the target for '{key}' must not be empty"));
+        }
+        if key.ends_with('/') && !target.ends_with('/') {
+            return Err(format!(
+                "{label}: the target for '{key}' must end with '/' because the specifier key does"
+            ));
+        }
+        map.insert(key.clone(), target.to_string());
+    }
+    Ok(map)
+}
+
+/// Parses an import map without touching the live one; `Err` omits the `configureLoader: ` prefix.
+fn parse_import_map(value: &serde_json::Value) -> Result<ImportMap, String> {
+    let parsed_string;
+    let value = match value {
+        serde_json::Value::String(s) if s.is_empty() => return Err("importMap must be an object or a JSON string".into()),
+        serde_json::Value::String(s) => {
+            parsed_string = serde_json::from_str::<serde_json::Value>(s)
+                .map_err(|e| format!("an import map must be valid JSON: {e}"))?;
+            &parsed_string
+        }
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => value,
+        _ => return Err("importMap must be an object or a JSON string".into()),
+    };
+    let top = value.as_object().ok_or("an import map must be a JSON object")?;
+    if let Some(other) = top.keys().find(|k| !matches!(k.as_str(), "imports" | "scopes")) {
+        return Err(format!("unsupported import-map section '{other}'; only \"imports\" and \"scopes\" are supported"));
+    }
+    let mut parsed = ImportMap::default();
+    if let Some(imports) = top.get("imports") {
+        let imports = imports.as_object().ok_or("the \"imports\" section must be an object")?;
+        parsed.imports = specifier_map(imports, "imports")?;
+    }
+    if let Some(scopes) = top.get("scopes") {
+        let scopes = scopes.as_object().ok_or("the \"scopes\" section must be an object")?;
+        for (prefix, entries) in scopes {
+            if prefix.is_empty() {
+                return Err("scopes: a scope key must not be empty".into());
+            }
+            let entries = entries
+                .as_object()
+                .ok_or_else(|| format!("scopes: the map for scope '{prefix}' must be an object"))?;
+            parsed.scopes.push((prefix.clone(), specifier_map(entries, &format!("scope '{prefix}'"))?));
+        }
+    }
+    parsed.scopes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| b.0.cmp(&a.0)));
+    Ok(parsed)
 }
 
 fn string_list(value: &serde_json::Value, what: &str) -> Result<Vec<String>, String> {
@@ -159,7 +207,8 @@ fn string_list(value: &serde_json::Value, what: &str) -> Result<Vec<String>, Str
         .as_array()
         .ok_or_else(|| format!("{what} must be an array of strings"))?
         .iter()
-        .map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("{what} must be an array of strings")))
+        .enumerate()
+        .map(|(i, v)| v.as_str().map(str::to_string).ok_or_else(|| format!("{what}[{i}] must be a string")))
         .collect()
 }
 
@@ -176,36 +225,10 @@ pub(crate) fn configure_loader(json: &str) -> Result<(), String> {
         }
     }
 
-    let import_map = match obj.get("importMap") {
-        None => None,
-        Some(map) => {
-            let map_obj = map.as_object().ok_or("configureLoader: importMap must be an object")?;
-            let mut parsed = ImportMap::default();
-            for (section, value) in map_obj {
-                match section.as_str() {
-                    "imports" => parsed.imports = string_map(value, "configureLoader: importMap.imports")?,
-                    "scopes" => {
-                        let scopes = value.as_object().ok_or("configureLoader: importMap.scopes must be an object")?;
-                        for (prefix, entries) in scopes {
-                            if prefix.is_empty() {
-                                return Err("configureLoader: a scope key must not be empty".into());
-                            }
-                            parsed.scopes.push((prefix.clone(), string_map(entries, &format!("configureLoader: scope '{prefix}'"))?));
-                        }
-                    }
-                    other => {
-                        return Err(format!(
-                            "configureLoader: unsupported import-map section '{other}'; only \"imports\" and \"scopes\" are supported"
-                        ))
-                    }
-                }
-            }
-            parsed
-                .scopes
-                .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| b.0.cmp(&a.0)));
-            Some(parsed)
-        }
-    };
+    let import_map = obj
+        .get("importMap")
+        .map(|m| parse_import_map(m).map_err(|e| format!("configureLoader: {e}")))
+        .transpose()?;
     let volatile = obj
         .get("volatilePatterns")
         .map(|v| string_list(v, "configureLoader: volatilePatterns"))
@@ -251,6 +274,9 @@ fn bust_marks() -> &'static Mutex<HashSet<String>> {
 }
 
 pub(crate) fn mark_keys_for_cache_bust(keys: &[String]) {
+    for key in keys {
+        crate::runtime_config::trace("registry", &format!("invalidated {key}"));
+    }
     if let Ok(mut m) = bust_marks().lock() {
         m.extend(keys.iter().cloned());
     }
@@ -336,6 +362,7 @@ fn fetch_once(url: &str, key: &str) -> Result<crate::winhttp::Response, String> 
     } else {
         url.to_string()
     };
+    crate::runtime_config::trace("fetch", &format!("GET {wire_url}"));
     let response = crate::winhttp::get(
         &wire_url,
         "Cache-Control: no-cache, no-store, max-age=0\r\nPragma: no-cache\r\n",

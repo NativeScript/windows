@@ -273,3 +273,214 @@ fn timer_globals_exist_before_core_loads() {
         "function,function,function,function"
     );
 }
+
+fn js_path(dir: &PathBuf) -> String {
+    dir.to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn builtin_modules_resolve_and_share_objects() {
+    let mut runtime = Runtime::new(".");
+    let got = eval(
+        &mut runtime,
+        r#"(function () {
+            var nodeModule = require('node:module'), nsModule = require('ns:module');
+            var nsUtil = require('ns:util'), nodeUtil = require('node:util');
+            return [
+                typeof nodeModule.createRequire, nodeModule !== nsModule, Object.isFrozen(nodeModule),
+                nodeModule.createRequire === nsModule.createRequire,
+                nsUtil.TextEncoder === globalThis.TextEncoder, nsUtil.TextDecoder === globalThis.TextDecoder,
+                nodeUtil.inspect === nsUtil.inspect, nodeUtil.format === nsUtil.format,
+                typeof require('node:url').fileURLToPath, typeof require('ns:runtime').getConfig,
+                typeof nsModule.createPumpingRequire, typeof nsModule.setHttpCacheEnabled,
+                typeof nsModule.clearHttpCache, typeof nsModule.setDevBootComplete,
+                require('ns:util') === nsUtil
+            ].join(',');
+        })()"#,
+    );
+    assert_eq!(got, "function,true,true,true,true,true,true,true,function,function,function,function,function,function,true");
+}
+
+#[test]
+fn unknown_builtins_throw_no_such_builtin() {
+    let dir = app_dir(
+        "unknown-builtin",
+        &[
+            ("bundle.mjs", "globalThis.__dir = import.meta.dirname;"),
+            ("bad.mjs", "import 'ns:nope';"),
+        ],
+    );
+    let mut runtime = Runtime::new(".");
+    run_entry(&mut runtime, &dir, "bundle.mjs");
+    assert_eq!(
+        eval(&mut runtime, "try { require('node:nope'); 'no' } catch (e) { e.message }"),
+        "No such built-in module: node:nope"
+    );
+    eval(&mut runtime, "import('ns:missing').then(() => globalThis.__r1 = 'resolved', (e) => globalThis.__r1 = e.message)");
+    assert_eq!(eval(&mut runtime, "globalThis.__r1"), "No such built-in module: ns:missing");
+    eval(
+        &mut runtime,
+        "import('./bad.mjs'.replace('.', globalThis.__dir)).then(() => globalThis.__r2 = 'resolved', (e) => globalThis.__r2 = e.message)",
+    );
+    assert!(eval(&mut runtime, "globalThis.__r2").contains("No such built-in module: ns:nope"));
+}
+
+#[test]
+fn builtins_import_statically_with_named_and_default_exports() {
+    let dir = app_dir(
+        "builtin-static",
+        &[(
+            "bundle.mjs",
+            "import { createRequire as __nsCreateRequire } from \"node:module\";const require = __nsCreateRequire(\"app:///\");\n\
+             import nodeModule from 'node:module';\n\
+             import util, { inspect, format, TextDecoder as TD } from 'ns:util';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             import runtime from 'ns:runtime';\n\
+             const ns = await import('ns:module');\n\
+             globalThis.__builtins = [typeof require, nodeModule.createRequire === __nsCreateRequire, util.inspect === inspect,\n\
+               TD === globalThis.TextDecoder, format('%s=%d', 'a', 7), typeof fileURLToPath, typeof runtime.setConfig,\n\
+               ns.default.createRequire === ns.createRequire, require('ns:util') === util].join(',');",
+        )],
+    );
+    let mut runtime = Runtime::new(".");
+    let _ = crate::get_last_js_error();
+    run_entry(&mut runtime, &dir, "bundle.mjs");
+    assert_eq!(crate::get_last_js_error(), None);
+    assert_eq!(eval(&mut runtime, "globalThis.__builtins"), "function,true,true,true,a=7,function,function,true,true");
+}
+
+#[test]
+fn create_require_argument_contract() {
+    let dir = app_dir("create-require", &[("lib/dep.js", "module.exports = 'dep';")]);
+    let base = js_path(&dir);
+    let mut runtime = Runtime::new(".");
+    let got = eval(
+        &mut runtime,
+        &format!(
+            r#"(function () {{
+                var cr = require('node:module').createRequire, base = '{base}';
+                var err = function (f) {{ try {{ f(); return 'no-throw'; }} catch (e) {{ return e.name + ':' + e.message; }} }};
+                return [
+                    cr(base + '/lib/')('./dep.js'),
+                    cr(base + '/lib/any.js')('./dep.js'),
+                    cr(require('node:url').pathToFileURL(base + '/lib/x.js'))('./dep.js'),
+                    cr(require('node:url').pathToFileURL(base + '/lib/x.js').href)('./dep.js'),
+                    err(function () {{ cr('relative/path.js'); }}),
+                    err(function () {{ cr(42); }}),
+                    err(function () {{ cr('http://localhost/x.js'); }}).split(':')[0],
+                    err(function () {{ cr(base + '/')(7); }})
+                ].join('|');
+            }})()"#
+        ),
+    );
+    let msg = "TypeError:The argument 'filename' must be a file URL object, file URL string, or absolute path string.";
+    assert_eq!(
+        got,
+        format!("dep|dep|dep|dep|{msg}|{msg}|TypeError|TypeError:The \"id\" argument must be of type string. Received type number (7)")
+    );
+}
+
+#[test]
+fn pumping_require_settles_top_level_await() {
+    let dir = app_dir(
+        "pumping",
+        &[
+            ("timer.mjs", "await new Promise((r) => setTimeout(r, 20));\nexport const late = 'after-timer';"),
+            ("plain.mjs", "await new Promise((r) => setTimeout(r, 20));\nexport const late = 'plain';"),
+            ("slow.mjs", "await new Promise((r) => setTimeout(r, 60000));\nexport const late = 'slow';"),
+            ("slower.mjs", "await new Promise((r) => setTimeout(r, 60000));\nexport const late = 'slower';"),
+            ("sync.mjs", "export const v = 'sync';"),
+        ],
+    );
+    let base = js_path(&dir);
+    let mut runtime = Runtime::new(".");
+    let got = eval(
+        &mut runtime,
+        &format!(
+            r#"(function () {{
+                var m = require('ns:module'), base = '{base}/';
+                var err = function (f) {{ try {{ f(); return 'no-throw'; }} catch (e) {{ return e.message; }} }};
+                var pumping = m.createPumpingRequire(base, {{ deadlineSeconds: 5 }});
+                var pending = m.createPumpingRequire(base, {{ deadlineSeconds: 0.05, onTimeout: 'return-pending' }});
+                var timeout = m.createPumpingRequire(base, {{ deadlineSeconds: 0.05 }});
+                return [
+                    pumping('./timer.mjs').late,
+                    m.createRequire(base)('./sync.mjs').v,
+                    err(function () {{ m.createRequire(base)('./plain.mjs'); }}).indexOf('top-level await') >= 0,
+                    typeof pending('./slow.mjs'),
+                    err(function () {{ timeout('./slower.mjs'); }}).indexOf('Top-level await timed out for ES module') === 0,
+                    err(function () {{ m.createPumpingRequire(base, {{ deadlineSeconds: 0 }}); }}),
+                    err(function () {{ m.createPumpingRequire(base, {{ onTimeout: 'x' }}); }}),
+                    err(function () {{ m.createPumpingRequire(base, {{ pumpRunLoop: 1 }}); }})
+                ].join('|');
+            }})()"#
+        ),
+    );
+    assert_eq!(
+        got,
+        "after-timer|sync|true|object|true|\
+         createPumpingRequire: 'deadlineSeconds' must be a positive finite number|\
+         createPumpingRequire: 'onTimeout' must be 'throw' or 'return-pending'|\
+         createPumpingRequire: 'pumpRunLoop' must be a boolean"
+    );
+}
+
+#[test]
+fn text_decoder_labels_utf16_and_errors() {
+    let mut runtime = Runtime::new(".");
+    let got = eval(
+        &mut runtime,
+        r#"(function () {
+            var err = function (f) { try { f(); return 'no-throw'; } catch (e) { return e.name + ':' + e.message; } };
+            var le = new TextDecoder('utf-16le'), be = new TextDecoder('UTF-16BE');
+            var streamed = le.decode(new Uint8Array([0x3d, 0xd8]), { stream: true }) + le.decode(new Uint8Array([0x00, 0xde]));
+            var into = new TextEncoder().encodeInto('h\u20ac', new Uint8Array(2));
+            return [
+                new TextDecoder('unicode-1-1-utf-8').encoding, le.encoding, be.encoding,
+                streamed === '\ud83d\ude00', be.decode(new Uint8Array([0xfe, 0xff, 0x00, 0x41])),
+                new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41])).length,
+                into.read + '/' + into.written,
+                err(function () { new TextDecoder('latin2'); }),
+                err(function () { new TextDecoder('utf-16le', { fatal: true }).decode(new Uint8Array([0x00, 0xd8])); }),
+                err(function () { TextDecoder(); }).split(':')[0],
+                Object.prototype.toString.call(new TextEncoder())
+            ].join('|');
+        })()"#,
+    );
+    assert_eq!(
+        got,
+        "utf-8|utf-16le|utf-16be|true|A|2|1/1|RangeError:The encoding \"latin2\" is not supported|\
+         TypeError:The encoded data was not valid|TypeError|[object TextEncoder]"
+    );
+}
+
+#[test]
+fn ns_runtime_config_and_node_url() {
+    let mut runtime = Runtime::new(".");
+    let got = eval(
+        &mut runtime,
+        r#"(function () {
+            var rt = require('ns:runtime'), url = require('node:url');
+            var err = function (f) { try { f(); return 'no-throw'; } catch (e) { return e.name + ':' + e.message; } };
+            rt.setConfig('releasedObjectPolicy', 'throw');
+            var policy = rt.getConfig('releasedObjectPolicy');
+            rt.setConfig('releasedObjectPolicy', 'report');
+            rt.setConfig('debug', 'esm,fetch');
+            var debug = rt.getConfig('debug');
+            rt.setConfig('debug', '');
+            return [
+                policy, debug, rt.getConfig('debug') === '',
+                err(function () { rt.setConfig('releasedObjectPolicy', 'x'); }),
+                err(function () { rt.getConfig('nope'); }),
+                url.fileURLToPath('file:///C:/a%20b/c.js'),
+                url.pathToFileURL('C:\\a b\\c.js').href,
+                err(function () { url.fileURLToPath('http://x/y'); })
+            ].join('|');
+        })()"#,
+    );
+    assert_eq!(
+        got,
+        "throw|esm,fetch|true|TypeError:'releasedObjectPolicy' must be 'report' or 'throw'|\
+         TypeError:Unknown runtime config key: 'nope'|C:\\a b\\c.js|file:///C:/a%20b/c.js|TypeError:The URL must be of scheme file"
+    );
+}

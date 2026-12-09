@@ -63,7 +63,8 @@ pub extern "C" fn runtime_init(app_root: *const c_char) -> i64 {
         if host_abi::initialize_runtime(&env, &app_root).is_err() {
             return 0;
         }
-        // Before the prelude, which builds `__nsModuleBuiltin` over these.
+        runtime::napi_engine::event_loop::set_microtask_drain(move || host::drain_microtasks(raw));
+        // Before the prelude, whose builtins.js wraps these natives.
         if let Err(e) = crate::esm::install_ns_module(&env) {
             runtime::store_last_js_error(format!("[ns:module] {e}"));
         }

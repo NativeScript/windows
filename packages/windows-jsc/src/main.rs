@@ -74,11 +74,14 @@ fn main() {
         }
 
         let _ = run_script(&env, ns_windows_common::url_polyfill::POLYFILL); // URL/URLSearchParams
-        // Before the prelude, which builds `__nsModuleBuiltin` over the runner's natives.
+        // Before the prelude, whose builtins.js wraps the runner's natives.
         if let Err(e) = runtime::napi_engine::module_runner::install(&env, eval_for_modules) {
             eprintln!("module runner install failed: {e}");
         }
         let _ = run_script(&env, ns_windows_common::prelude::PRELUDE); // queueMicrotask + NSWinRT
+        runtime::napi_engine::event_loop::set_microtask_drain(move || {
+            ffi::js_execute_pending_jobs(env_raw);
+        });
         let drain = || {
             // No-op in the JSC shim (JSC drains microtasks when the VM returns to the host);
             // kept so all four hosts share the same loop contract.

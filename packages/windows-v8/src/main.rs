@@ -95,7 +95,11 @@ fn main() {
         }
 
         let _ = run_script(&env, ns_windows_common::url_polyfill::POLYFILL); // URL/URLSearchParams
+        if let Err(e) = windows_v8::esm::install_ns_module(&env) {
+            eprintln!("ns:module install failed: {e}");
+        }
         let _ = run_script(&env, ns_windows_common::prelude::PRELUDE); // queueMicrotask + NSWinRT
+        runtime::napi_engine::event_loop::set_microtask_drain(move || windows_v8::drain(env_raw));
         let drain = || windows_v8::drain(env_raw);
 
         // App mode: `nativescript-windows <script.js>`: run the script, then drive the event

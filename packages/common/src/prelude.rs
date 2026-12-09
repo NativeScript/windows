@@ -9,7 +9,7 @@
 //! Kept engine-conservative (function expressions, no async/await syntax) so one source runs
 //! unchanged on QuickJS, Hermes, V8, and JSC.
 
-pub const PRELUDE: &str = r#"
+pub const PRELUDE: &str = concat!(r#"
 (function (g) {
   'use strict';
 
@@ -267,17 +267,20 @@ pub const PRELUDE: &str = r#"
     return g.__nsResolveModulePath(specifier, parent, appRoot);
   }
 
-  function makeRequire(callerFile) {
+  // `pumping` (createPumpingRequire's options) carries down the dependency tree.
+  function makeRequire(callerFile, pumping) {
     return function require(specifier) {
-      if (specifier === 'ns:module' && g.__nsModuleBuiltin) { return g.__nsModuleBuiltin; }
-      if (specifier === 'node:module' && g.__nsNodeModuleBuiltin) { return g.__nsNodeModuleBuiltin; }
+      if (typeof specifier !== 'string') { throw g.__nsInvalidRequireId(specifier); }
+      // `ns:` / `node:` are builtins before any file lookup (runtime/src/js/builtins.js).
+      if (g.__nsIsBuiltinSpecifier(specifier)) { return g.__nsRequireBuiltin(specifier); }
       // Node-API addons: `system_lib://name.node` (next to the app executable) or a `.node` path.
-      if (typeof specifier === 'string' && typeof g.__nsLoadNativeAddon === 'function' &&
+      if (typeof g.__nsLoadNativeAddon === 'function' &&
           (specifier.indexOf('system_lib://') === 0 || /\.node$/i.test(specifier))) {
         return g.__nsLoadNativeAddon(specifier, callerFile || '', g.__nsAppRoot || '');
       }
       var resolved = resolveSpecifier(specifier, callerFile);
       if (!resolved) { throw new Error('Cannot find module: ' + specifier); }
+      if (/\.mjs$/i.test(resolved)) { return g.__nsRequireEsm(resolved, pumping || null); }
 
       var key = resolved.replace(/\\/g, '/').toLowerCase();
       if (cjsCache.has(key)) { return cjsCache.get(key).exports; }
@@ -294,7 +297,7 @@ pub const PRELUDE: &str = r#"
       }
 
       var dirName = resolved.replace(/\//g, '\\').replace(/\\[^\\]*$/, '');
-      var childRequire = makeRequire(resolved);
+      var childRequire = makeRequire(resolved, pumping);
 
       try {
         // A named script, so engines cache its compiled code. The module starts on line 1.
@@ -311,52 +314,9 @@ pub const PRELUDE: &str = r#"
     };
   }
 
-  g.require = makeRequire(null);
-
-  function createRequire(filenameOrURL) {
-    var value = filenameOrURL && typeof filenameOrURL === 'object' ? filenameOrURL.href : filenameOrURL;
-    if (typeof value !== 'string') {
-      throw new TypeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string.");
-    }
-    if (/^https?:/.test(value)) {
-      throw new TypeError('createRequire() cannot take an http(s) URL (' + value + '): use import() for remote modules.');
-    }
-    if (value.indexOf('app:') === 0) {
-      var appRoot = (g.__nsAppRoot || '').replace(/[\\\/]+$/, '');
-      value = appRoot + '\\app\\' + value.replace(/^app:\/*/, '').replace(/\//g, '\\');
-    } else if (value.indexOf('file:') === 0) {
-      value = decodeURIComponent(value.replace(/^file:\/\/(localhost)?/, '').replace(/[?#].*$/, '')).replace(/^\/([A-Za-z]:)/, '$1');
-    }
-    // a folder, as in Node
-    if (/[\\\/]$/.test(value)) { value += 'noop.js'; }
-    return makeRequire(value);
-  }
-
-  Object.defineProperty(g, '__nsNodeModuleBuiltin', { value: Object.freeze({ createRequire: createRequire }), enumerable: false });
-
-  // The `ns:module` builtin (require/import/import()): the dev-loader control surface
-  // @nativescript/vite's HMR client drives, as on iOS/Android and the classic runtime. Present
-  // only on engines with a module loader (the natives come from the engine package). Members are
-  // frozen and non-throwing to feature-detect.
-  if (!g.__nsModuleBuiltin && typeof g.__nsModuleConfigureLoader === 'function') {
-    var nsModule = {
-      configureLoader: function configureLoader(config) {
-        if (!config || typeof config !== 'object') { throw new TypeError('configureLoader expects a config object'); }
-        g.__nsModuleConfigureLoader(JSON.stringify(config));
-      },
-      invalidateModules: function invalidateModules(urls) {
-        return g.__nsModuleInvalidate(urls);
-      },
-      getLoadedModuleUrls: function getLoadedModuleUrls() {
-        return g.__nsModuleLoadedUrls();
-      },
-      setDevBootComplete: function setDevBootComplete(done) {
-        if (typeof g.__nsModuleSetDevBootComplete === 'function') { g.__nsModuleSetDevBootComplete(!!done); }
-      },
-      createRequire: createRequire
-    };
-    Object.defineProperty(g, '__nsModuleBuiltin', { value: Object.freeze(nsModule), enumerable: false });
-  }
+  g.require = makeRequire(null, null);
+  // createRequire / createPumpingRequire (builtins.js) mint requires through this.
+  Object.defineProperty(g, '__nsMakeRequire', { value: makeRequire, enumerable: false });
 
   // Top-level CJS globals for scripts executed outside a factory wrapper (e.g. when the host
   // calls runtime_runscript directly with a CJS file: runtime.js/vendor.js/the app bundle).
@@ -376,5 +336,4 @@ pub const PRELUDE: &str = r#"
     Object.defineProperty(g, '__filename', { value: _appDir + '\\bundle.js', writable: true, configurable: true });
   }
 })(globalThis);
-'prelude-ok'
-"#;
+"#, include_str!("../../../runtime/src/js/builtins.js"), "\n'prelude-ok'\n");

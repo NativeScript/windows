@@ -47,11 +47,12 @@ fn main() {
         // Install the URL/URLSearchParams polyfill (QuickJS has no built-in URL) and the runtime
         // prelude (queueMicrotask + NSWinRT.toPromise over the event-loop keep-alive natives).
         let _ = shim::run_script_checked(raw_v, ns_windows_common::url_polyfill::POLYFILL);
-        // Before the prelude, which builds `__nsModuleBuiltin` over the runner's natives.
+        // Before the prelude, whose builtins.js wraps the runner's natives.
         if let Err(e) = runtime::napi_engine::module_runner::install(&env, eval_for_modules) {
             eprintln!("module runner install failed: {e}");
         }
         let _ = shim::run_script_checked(raw_v, ns_windows_common::prelude::PRELUDE);
+        runtime::napi_engine::event_loop::set_microtask_drain(move || shim::drain_microtasks(raw_v));
         let drain = || shim::drain_microtasks(raw_v);
 
         // App mode: `nativescript-windows <script.js>`: run the script, then drive the event

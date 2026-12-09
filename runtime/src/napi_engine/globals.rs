@@ -74,6 +74,10 @@ pub fn install_globals(env: &Env) -> napi::Result<()> {
         global.set_named_property("console", console)?;
     }
 
+    crate::napi_engine::text_encoding::install(env)?;
+    // Natives behind the shared builtin modules (ns:runtime, inspect, createPumpingRequire).
+    crate::napi_engine::builtins::install_builtin_natives(env)?;
+
     // Native URL parse helpers (back the JS URL/URLSearchParams polyfill). Harmless to always
     // install; the polyfill only exposes URL when the host lacks it (Node/Bun/Deno already have it).
     crate::napi_engine::url::install_url_natives(env, &mut global)?;
@@ -166,13 +170,7 @@ pub fn install_console_timers(env: &Env, console: &mut JsObject) -> napi::Result
         let mut value = String::from("[ERROR] Assertion failed");
         if ctx.length > 1 {
             value.push_str(": ");
-            for i in 1..ctx.length {
-                let part = arg_string(&ctx, i, "");
-                value.push_str(&part);
-                if i + 1 < ctx.length {
-                    value.push(' ');
-                }
-            }
+            crate::napi_engine::console::format_args(ctx.env, &ctx, 1, &mut value);
         } else {
             value.push_str(": console.assert");
         }

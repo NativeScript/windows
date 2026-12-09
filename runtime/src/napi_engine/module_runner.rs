@@ -6,7 +6,7 @@
 //! hoisted above the imports, so live bindings hold through import cycles.
 //!
 //! Resolution, source loading (files, the sealed app.nsbundle, HTTP dev-server modules, the
-//! `ns:module` builtin) and error text come from `crate::esm_loader`, as for the V8 engines, so a
+//! `ns:` / `node:` builtins) and error text come from `crate::esm_loader`, as for the V8 engines, so a
 //! graph resolves the same way on every engine. The engine supplies only its script evaluator.
 //! Top-level await is supported (every module body is async); `import()` from a classic script is
 //! not, since that syntax never reaches the transform.
@@ -163,8 +163,8 @@ fn load(ctx: CallContext) -> napi::Result<JsObject> {
 }
 
 /// Install the runner's natives and the runner itself, then `ns:module`'s natives over it. Call
-/// after `host_abi::initialize_runtime` and before the shared prelude (which builds
-/// `__nsModuleBuiltin` from `__nsModuleConfigureLoader`).
+/// after `host_abi::initialize_runtime` and before the shared prelude (whose builtins.js registers
+/// `ns:module` when `__nsModuleConfigureLoader` exists).
 pub fn install(env: &Env, eval: EvalScript) -> napi::Result<()> {
     EVAL.with(|e| e.set(Some(eval)));
     let mut global = env.get_global()?;
@@ -278,7 +278,7 @@ pub const RUNNER: &str = r#"
   // `import.meta`: `url` (a file:/// URL, as bundlers' `new URL(x, import.meta.url)` expect),
   // `filename` and `dirname`. A served module's identity is its URL alone.
   function importMeta(key) {
-    if (/^https?:\/\//.test(key) || key === 'ns:module') { return { url: key }; }
+    if (/^(https?:\/\/|ns:|node:)/.test(key)) { return { url: key }; }
     var path = key.indexOf('\\\\?\\') === 0 ? key.slice(4) : key;
     var sep = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'));
     return {
@@ -376,6 +376,12 @@ pub const RUNNER: &str = r#"
     }
   }
 
+  // The exports of a module that may still be evaluating (createPumpingRequire's 'return-pending').
+  function namespaceOf(spec) {
+    var record = registry.get(resolve(spec, null));
+    return record ? record.exports : undefined;
+  }
+
   function runEntry(key) {
     var promise;
     try {
@@ -415,7 +421,7 @@ pub const RUNNER: &str = r#"
   };
 
   Object.defineProperty(g, '__nsEsmRunner', {
-    value: Object.freeze({ runEntry: runEntry, importModule: dynamicImport }),
+    value: Object.freeze({ runEntry: runEntry, importModule: dynamicImport, namespaceOf: namespaceOf }),
     configurable: true
   });
 })(globalThis);

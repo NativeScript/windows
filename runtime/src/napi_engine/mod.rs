@@ -6,6 +6,7 @@
 //! on any host/engine that implements it (Node/Deno = V8, Bun = JSC, and standalone QuickJS/
 //! Hermes/V8 via vendored shims).
 
+pub mod builtins;
 pub mod composition_window;
 pub mod console;
 pub mod crash_reporter;
@@ -23,6 +24,7 @@ pub mod module_runner;
 pub mod ns_hostobject;
 pub mod ns_proxy;
 pub mod subtle;
+pub mod text_encoding;
 pub mod timers;
 pub mod url;
 pub mod value;

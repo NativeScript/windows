@@ -39,6 +39,7 @@ pub mod ffi {
         /// Run an entry ES module; errors are reported through `esm::ns_esm_report_error`.
         pub fn js_run_module(env: napi_env, source: *const c_char, key: *const c_char) -> i32;
         pub fn js_esm_evict(key: *const c_char) -> i32;
+        pub fn js_esm_namespace(env: napi_env, key: *const c_char, result: *mut napi_value) -> i32;
         pub fn js_esm_for_each_key(
             visit: extern "C" fn(key: *const c_char, user: *mut std::ffi::c_void),
             user: *mut std::ffi::c_void,

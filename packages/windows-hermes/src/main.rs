@@ -49,11 +49,12 @@ fn main() {
 
         // The full WinRT runtime running on standalone Hermes (no Node/Bun/Deno).
         let _ = run_script(&env, ns_windows_common::url_polyfill::POLYFILL); // URL/URLSearchParams
-        // Before the prelude, which builds `__nsModuleBuiltin` over the runner's natives.
+        // Before the prelude, whose builtins.js wraps the runner's natives.
         if let Err(e) = runtime::napi_engine::module_runner::install(&env, eval_for_modules) {
             eprintln!("module runner install failed: {e}");
         }
         let _ = run_script(&env, ns_windows_common::prelude::PRELUDE); // queueMicrotask + NSWinRT
+        runtime::napi_engine::event_loop::set_microtask_drain(move || drain_microtasks(env_raw));
         let drain = || drain_microtasks(env_raw);
 
         // App mode: `nativescript-windows <script.js>`: run the script, then drive the event

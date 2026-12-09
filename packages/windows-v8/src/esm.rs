@@ -103,11 +103,11 @@ pub fn evict(key: &str) -> bool {
     unsafe { crate::ffi::js_esm_evict(c.as_ptr()) != 0 }
 }
 
-/// `ns:module` natives the prelude's `__nsModuleBuiltin` wraps: `__nsModuleConfigureLoader(json)`,
-/// `__nsModuleInvalidate(urls) → removed count` and `__nsModuleLoadedUrls() → string[]`.
-#[cfg(feature = "host_dll")]
+/// `ns:module` natives builtins.js wraps: `__nsModuleConfigureLoader(json)`,
+/// `__nsModuleInvalidate(urls) → removed count`, `__nsModuleLoadedUrls() → string[]` and
+/// `__nsEsmNamespace(spec)`.
 pub fn install_ns_module(env: &napi::Env) -> napi::Result<()> {
-    use napi::{CallContext, JsObject, JsUnknown, ValueType};
+    use napi::{CallContext, JsObject, JsUnknown, NapiValue, ValueType};
 
     let mut global = env.get_global()?;
 
@@ -164,5 +164,18 @@ pub fn install_ns_module(env: &napi::Env) -> napi::Result<()> {
         Ok(array)
     })?;
     global.set_named_property("__nsModuleLoadedUrls", loaded)?;
+
+    // createPumpingRequire's 'return-pending': a module's namespace while it still evaluates.
+    let namespace = env.create_function_from_closure("__nsEsmNamespace", |ctx: CallContext| {
+        let spec = ctx.get::<JsUnknown>(0)?.coerce_to_string()?.into_utf8()?.as_str()?.to_owned();
+        let key = CString::new(esm_loader::resolve(&spec, None)).map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        let mut result = std::ptr::null_mut();
+        unsafe { crate::ffi::js_esm_namespace(ctx.env.raw(), key.as_ptr(), &mut result) };
+        if result.is_null() {
+            return ctx.env.get_undefined().map(|u| u.into_unknown());
+        }
+        Ok(unsafe { JsUnknown::from_raw_unchecked(ctx.env.raw(), result) })
+    })?;
+    global.set_named_property("__nsEsmNamespace", namespace)?;
     Ok(())
 }

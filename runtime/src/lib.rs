@@ -51,6 +51,10 @@ pub mod source_protect;
 mod subtle;
 #[cfg(feature = "classic")]
 mod subtle_v8;
+pub mod runtime_config;
+pub mod text_encoding;
+#[cfg(feature = "classic")]
+mod text_encoding_v8;
 mod struct_reference;
 #[cfg(feature = "classic")]
 mod struct_value;
@@ -2174,16 +2178,52 @@ thread_local! {
     static ESM_LOAD_ERRORS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
-const NS_MODULE_BUILTIN: &str = "ns:module";
-/// Imported by every `@nativescript/vite` chunk that uses `require`.
-const NODE_MODULE_BUILTIN: &str = "node:module";
-
+/// `ns:` / `node:` specifiers name runtime builtins and are their own registry keys.
 fn is_builtin(key: &str) -> bool {
-    key == NS_MODULE_BUILTIN || key == NODE_MODULE_BUILTIN
+    key.starts_with("ns:") || key.starts_with("node:")
 }
 
-/// Resolve a module specifier to its registry key: `ns:module` for the builtin, a canonical URL
-/// for modules served over HTTP(S), otherwise an absolute file path.
+/// The public builtin registry (runtime/src/js/builtins.js) and each module's named exports.
+const BUILTIN_EXPORTS: &[(&str, &[&str])] = &[
+    (
+        "ns:module",
+        &[
+            "configureLoader",
+            "invalidateModules",
+            "getLoadedModuleUrls",
+            "createRequire",
+            "createPumpingRequire",
+            "setHttpCacheEnabled",
+            "clearHttpCache",
+            "setDevBootComplete",
+        ],
+    ),
+    ("ns:runtime", &["setConfig", "getConfig"]),
+    ("ns:util", &["inspect", "format", "TextEncoder", "TextDecoder"]),
+    ("node:module", &["createRequire"]),
+    ("node:url", &["fileURLToPath", "pathToFileURL"]),
+    ("node:util", &["inspect", "format", "TextEncoder", "TextDecoder"]),
+];
+
+/// ES module source for a builtin: its exports object is also the default export. Materialized
+/// through `__nsRequireBuiltin`, so the ESM and CommonJS views share one object, and an
+/// unavailable builtin throws the same error either way.
+fn builtin_module_source(key: &str) -> Option<String> {
+    let (_, names) = BUILTIN_EXPORTS.iter().find(|(k, _)| *k == key)?;
+    let spec = serde_json::to_string(key).ok()?;
+    let mut source = format!("const m = globalThis.__nsRequireBuiltin({spec});\nexport default m;\n");
+    for name in names.iter() {
+        source.push_str(&format!("export const {name} = m.{name};\n"));
+    }
+    Some(source)
+}
+
+fn no_such_builtin(key: &str) -> String {
+    format!("No such built-in module: {key}")
+}
+
+/// Resolve a module specifier to its registry key: the specifier itself for an `ns:` / `node:`
+/// builtin, a canonical URL for modules served over HTTP(S), otherwise an absolute file path.
 ///
 /// Order follows the iOS/Android runtimes: builtins, then the `configureLoader` import map, then
 /// absolute URLs, then relative/root-absolute specifiers from an HTTP referrer (resolved as URLs,
@@ -2302,6 +2342,9 @@ fn resolve_module_callback<'s>(
 }
 
 fn module_not_found_message(spec: &str, referrer: Option<&str>, resolved: &str) -> String {
+    if is_builtin(resolved) {
+        return no_such_builtin(resolved);
+    }
     let from = referrer.map(|r| format!(" imported from {r}")).unwrap_or_default();
     match ESM_LOAD_ERRORS.with(|m| m.borrow().get(resolved).cloned()) {
         Some(reason) => format!("{reason}{from}"),
@@ -2401,19 +2444,6 @@ fn js_error_value<'s>(scope: &mut v8::PinScope<'s, '_>, msg: &str) -> v8::Local<
     }
 }
 
-/// Source of the `ns:module` builtin: the dev-loader control surface (`configureLoader`,
-/// `invalidateModules`, `getLoadedModuleUrls`, `createRequire`) the HELPER_SOURCE installs as
-/// `__nsModuleBuiltin`, re-exported for `import … from "ns:module"`.
-const NS_MODULE_SOURCE: &str = "const m = globalThis.__nsModuleBuiltin;\n\
-export default m;\n\
-export const configureLoader = m.configureLoader, invalidateModules = m.invalidateModules, \
-getLoadedModuleUrls = m.getLoadedModuleUrls, createRequire = m.createRequire, \
-setDevBootComplete = m.setDevBootComplete;\n";
-
-const NODE_MODULE_SOURCE: &str = "const m = globalThis.__nsNodeModuleBuiltin;\n\
-export default m;\n\
-export const createRequire = m.createRequire;\n";
-
 /// Registry key for a URL handed in by JS (`invalidateModules`): canonical for HTTP, a path for
 /// `file://`, verbatim otherwise.
 fn registry_key_for(url: &str) -> String {
@@ -2500,6 +2530,24 @@ pub(crate) fn handle_ns_module_invalidate(
     rv.set(v8::Integer::new(scope, removed as i32).into());
 }
 
+/// `__nsEsmNamespace(spec)`: the namespace of a registered (instantiated) module, which may still
+/// be evaluating; createPumpingRequire's 'return-pending'.
+#[cfg(feature = "classic")]
+pub(crate) fn handle_esm_namespace(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let key = resolve_esm_path(&args.get(0).to_rust_string_lossy(scope), None);
+    let Some(module) = ESM_MODULE_REGISTRY.with(|r| r.borrow().get(&key).cloned()) else {
+        return;
+    };
+    let module = v8::Local::new(scope, &module);
+    if !matches!(module.get_status(), v8::ModuleStatus::Uninstantiated | v8::ModuleStatus::Instantiating) {
+        rv.set(module.get_module_namespace());
+    }
+}
+
 /// `ns:module` `getLoadedModuleUrls()`: the URL-keyed (served) modules currently registered.
 #[cfg(feature = "classic")]
 pub(crate) fn handle_ns_module_loaded_urls(
@@ -2536,13 +2584,15 @@ fn record_load_error(key: &str, reason: String) {
     ESM_LOAD_ERRORS.with(|m| m.borrow_mut().insert(key.to_string(), reason));
 }
 
-/// Source text for a registry key: the builtin, an HTTP module (fetched now), or a file.
+/// Source text for a registry key: a builtin, an HTTP module (fetched now), or a file.
 fn read_module_source(key: &str) -> Option<String> {
-    if key == NS_MODULE_BUILTIN {
-        return Some(NS_MODULE_SOURCE.to_string());
-    }
-    if key == NODE_MODULE_BUILTIN {
-        return Some(NODE_MODULE_SOURCE.to_string());
+    crate::runtime_config::trace("esm", &format!("load {key}"));
+    if is_builtin(key) {
+        let source = builtin_module_source(key);
+        if source.is_none() {
+            ESM_LOAD_ERRORS.with(|m| m.borrow_mut().insert(key.to_string(), no_such_builtin(key)));
+        }
+        return source;
     }
     if crate::esm_http::is_http(key) {
         return match crate::esm_http::fetch_module(&http_fetch_url(key), key) {
@@ -2687,9 +2737,10 @@ pub mod esm_loader {
         crate::esm_http::mark_keys_for_cache_bust(keys)
     }
 
-    /// Specifier (and registry key) of the `ns:module` builtin, which re-exports
-    /// `globalThis.__nsModuleBuiltin`.
-    pub const NS_MODULE: &str = super::NS_MODULE_BUILTIN;
+    /// Whether a registry key names an `ns:` / `node:` builtin.
+    pub fn is_builtin(key: &str) -> bool {
+        super::is_builtin(key)
+    }
 }
 
 /// Load, link and evaluate the module graph rooted at `resolved` (`source` when the caller
