@@ -18,9 +18,9 @@ devtools = ["dep:runtime-devtools"]
 # Always run V8 with --jitless (Xbox). Without it, jitless is still picked automatically when the
 # process cannot make memory executable (runtime/src/jit_policy.rs).
 jitless = ["runtime/jitless"]
-# Xbox (UWP on a Dev Mode console, @nativescript/xbox): jitless V8, and the desktop-only DLLs
-# delay-loaded (build.rs).
-xbox = ["jitless"]
+# Xbox (UWP on a Dev Mode console, @nativescript/xbox): jitless V8, no message pumping during HTTP
+# imports, and the desktop-only DLLs delay-loaded (build.rs).
+xbox = ["jitless", "runtime/uwp"]
 
 [dependencies]
 runtime = { path = "../runtime" }

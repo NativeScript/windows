@@ -46,6 +46,30 @@ fn bundle_key() -> Option<String> {
     Some(key.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Whether this is a debug build's host, which loads the app from the Vite dev server. The exe
+/// ships as a release host (a zero after the marker); `ns run xbox` and debug `ns build xbox` set
+/// the byte in their copy of the exe, the way the WinUI template picks its devtools DLL for Debug.
+#[used]
+static DEBUG_HOST_SLOT: [u8; 17] = {
+    let marker = *b"NSXBOX:DEBUGHOST";
+    let mut slot = [0u8; 17];
+    let mut i = 0;
+    while i < marker.len() {
+        slot[i] = marker[i];
+        i += 1;
+    }
+    slot
+};
+
+fn marks_debug_host(slot: &[u8; 17]) -> bool {
+    slot[16] == 1
+}
+
+fn debug_host() -> bool {
+    // Volatile: the slot's contents are only known once the CLI has patched the file.
+    marks_debug_host(&unsafe { std::ptr::read_volatile(&DEBUG_HOST_SLOT) })
+}
+
 /// A file from the sealed `app.nsbundle` if the app has one, else from disk.
 fn read_app_file(path: &str) -> Option<String> {
     ns::runtime_read_protected_file(path).or_else(|| std::fs::read_to_string(path).ok())
@@ -112,6 +136,10 @@ fn boot() -> Result<()> {
     if let Some(key) = bundle_key() {
         let ok = ns::runtime_set_bundle_key(&key);
         log(&format!("[host] bundle key set={ok}"));
+    }
+    if debug_host() {
+        let ok = ns::runtime_set_debug_build(true);
+        log(&format!("[host] debug host set={ok}"));
     }
     // The runtime's app root is the package folder, as the WinUI template passes it (its exe's
     // folder): it adds `app\` itself, e.g. resolving a webpack bundle's top-level
@@ -289,5 +317,25 @@ fn window_activate_logged(window: &windows_core::IInspectable) {
     match xaml::window_activate(window) {
         Ok(()) => log("[host] window activated"),
         Err(e) => log(&format!("[host] activate error: {e:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_exe_is_a_release_host() {
+        assert!(!marks_debug_host(&DEBUG_HOST_SLOT));
+        assert_eq!(&DEBUG_HOST_SLOT[..16], b"NSXBOX:DEBUGHOST");
+    }
+
+    #[test]
+    fn a_patched_exe_is_a_debug_host() {
+        let mut slot = DEBUG_HOST_SLOT;
+        slot[16] = 1;
+        assert!(marks_debug_host(&slot));
+        slot[16] = 2;
+        assert!(!marks_debug_host(&slot));
     }
 }

@@ -204,11 +204,22 @@ pub extern "C" fn runtime_set_bundle_key(key_hex: *const c_char) -> c_int {
     runtime::source_protect::set_custom_key_hex(hex.as_ref()) as c_int
 }
 
+/// Marks the host as a debug build, where dev-server modules (Vite HMR) always load, as the engine
+/// runtimes' export of the same name does. A devtools build is one already. For hosts that can't
+/// pick a DLL per configuration, such as the prebuilt Xbox host. Call before `runtime_init`.
+#[no_mangle]
+pub extern "C" fn runtime_set_debug_build(debug: c_int) {
+    runtime::esm_http::set_debug_build(debug != 0 || cfg!(feature = "devtools"));
+}
+
 #[no_mangle]
 pub extern "C" fn runtime_init(app_root: *const c_char) -> i64 {
     install_veh();
-    // Debug (devtools) hosts may load ES modules from a dev server (Vite HMR).
-    runtime::esm_http::set_debug_build(cfg!(feature = "devtools"));
+    // Debug (devtools) hosts may load ES modules from a dev server (Vite HMR). Only ever set here:
+    // a host may have marked itself with runtime_set_debug_build already.
+    if cfg!(feature = "devtools") {
+        runtime::esm_http::set_debug_build(true);
+    }
     let result = std::panic::catch_unwind(|| {
         let mut boxed = if app_root.is_null() {
             Box::new(Runtime::new(""))

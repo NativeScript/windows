@@ -29,8 +29,9 @@ host_dll = []
 icu = []
 # Xbox (@nativescript/xbox-hermes, UWP on a Dev Mode console): the desktop-only DLLs delay-loaded
 # (build.rs). Build with --no-default-features so the `uwp/x64` Hermes build is used: an Xbox app
-# has package identity. Hermes on x64 is an interpreter, so it needs no JIT changes.
-xbox = ["host_dll"]
+# has package identity. No message pumping during HTTP imports. Hermes on x64 is an interpreter,
+# so it needs no JIT changes.
+xbox = ["host_dll", "runtime/uwp"]
 
 [dependencies]
 runtime = { path = "../../runtime", default-features = false, features = ["napi_engine", "node_api", "module_runner"] }

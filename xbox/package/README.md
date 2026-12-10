@@ -29,7 +29,10 @@ export NS_XBOX_PASSWORD=secret
 ns run xbox
 ```
 
-`ns run xbox` streams `console.log` output and syncs your JavaScript changes as you work.
+`ns run xbox` streams `console.log` output. With Vite the app loads its code from the dev server on your machine and
+hot-reloads your changes (the console has to reach your machine on the dev server's port, 5173 by default); with
+webpack the CLI syncs the changed files and restarts the app. Only debug builds load modules over HTTP: a release build
+needs `security.allowRemoteModules` in `nativescript.config.ts`.
 
 ### Engines
 

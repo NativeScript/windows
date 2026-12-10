@@ -45,7 +45,7 @@ pub fn runtime_free_js_error(ptr: *mut c_char) {
 }
 
 // Exports only some builds have, looked up at run time so the exe still loads with every engine:
-// the protected-bundle functions are newer than some runtime builds.
+// the protected-bundle and debug-build functions are newer than some runtime builds.
 mod optional {
     use std::ffi::{c_char, CStr};
     use windows::core::{w, PCSTR};
@@ -77,6 +77,15 @@ pub fn runtime_set_bundle_key(hex: &str) -> bool {
     let f: unsafe extern "C" fn(*const c_char) -> i32 = unsafe { std::mem::transmute(f) };
     let hex = std::ffi::CString::new(hex).unwrap_or_default();
     unsafe { f(hex.as_ptr()) != 0 }
+}
+
+/// `runtime_set_debug_build`: dev-server modules always load. Call before `runtime_init`. False
+/// when the runtime predates the export.
+pub fn runtime_set_debug_build(debug: bool) -> bool {
+    let Some(f) = optional::find(c"runtime_set_debug_build") else { return false };
+    let f: unsafe extern "C" fn(i32) = unsafe { std::mem::transmute(f) };
+    unsafe { f(debug as i32) };
+    true
 }
 
 /// A file from the sealed `app.nsbundle` (None when there's no bundle or it isn't in it).
