@@ -3690,7 +3690,7 @@ namespace v8impl {
         }
 
         static v8::Intercepted Setter(v8::Local<v8::Name> property, v8::Local<v8::Value> value,
-                                      const v8::PropertyCallbackInfo<void> &info) {
+                                      const v8::PropertyCallbackInfo<v8::Boolean> &info) {
             auto isolate = info.GetIsolate();
             v8::Local<v8::Object> self = info.Holder();
             auto *hostObject = static_cast<NapiHostObject *>(self->GetAlignedPointerFromInternalField(
@@ -3827,7 +3827,7 @@ namespace v8impl {
         }
 
         static v8::Intercepted IndexedSetter(uint32_t index, v8::Local<v8::Value> value,
-                                             const v8::PropertyCallbackInfo<void>& info) {
+                                             const v8::PropertyCallbackInfo<v8::Boolean>& info) {
             v8::Local<v8::Object> self = info.Holder();
             auto *hostObject = static_cast<NapiHostObject *>(self->GetAlignedPointerFromInternalField(
                     0, v8::kEmbedderDataTypeTagDefault));
@@ -3858,7 +3858,8 @@ namespace v8impl {
                                                         4,
                                                         argv, &result);
                 if (status == napi_ok) {
-                    // [windows port] V8 14.7 setter interceptors return Intercepted (ReturnValue<void>).
+                    // [windows port] V8 14.7 setter interceptors return Intercepted; V8 15.8 types their info as
+                    // PropertyCallbackInfo<Boolean>.
                     return v8::Intercepted::kYes;
                 } else {
                     napi_value ex;

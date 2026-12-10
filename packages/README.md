@@ -37,7 +37,7 @@ Same convention as `@nativescript/android` / `@nativescript/ios`:
 |---|---|---|---|
 | `windows-quickjs` | `@nativescript/windows-quickjs` | compiled from source (quickjs-ng + napi-android shim) | shim (compiled) |
 | `windows-hermes` | `@nativescript/windows-hermes` | **prebuilt** `hermes.dll` (Microsoft.JavaScript.Hermes NuGet) | ✅ yes (napi+jsr) |
-| `windows-v8` | `@nativescript/windows-v8` | **in-tree**: rusty_v8 (V8 14.7, prebuilt static lib + headers) | napi-android v8 shim, ported to V8 14.7 |
+| `windows-v8` | `@nativescript/windows-v8` | **in-tree**: rusty_v8 (V8 15.8, prebuilt static lib + headers) | napi-android v8 shim, ported to V8 15.8 |
 | `windows-jsc` | `@nativescript/windows-jsc` | **Playwright's** `webkit-win64` `JavaScriptCore.dll` (current; buildbot is dead) | napi-android JSC shim over the public C API (+ 2 Win fixes) |
 
 All four supported engines run the full WinRT runtime with no Node. (PrimJS was dropped — its

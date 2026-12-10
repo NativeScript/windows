@@ -7,7 +7,7 @@ description = "Node-API over the classic engine's V8: napi-android's v8-api.cpp 
 [dependencies]
 # The shim's C++ calls V8; this keeps rusty_v8's static library (and its headers, which build.rs
 # finds in the registry source) in the link.
-v8 = "147"
+v8 = "158"
 
 [build-dependencies]
 cc = "1"

@@ -273,10 +273,21 @@ trampolines! {
     int6, float6 (a, b, c, d, e, f);
 }
 
+struct Overloads(&'static [CFunction]);
+unsafe impl Send for Overloads {}
+
 /// The fast overload for a planned method; the template's data stays its `DeclarationFFI`.
-pub(crate) fn cfunction(fs: &FastMethod) -> CFunction {
+/// V8 keeps a pointer to a template's overloads, so they must be `'static`: one leaked slice
+/// per arity and return type, like `info`.
+pub(crate) fn overloads(fs: &FastMethod) -> &'static [CFunction] {
+    static OVERLOADS: OnceLock<Mutex<HashMap<(usize, u8), Overloads>>> = OnceLock::new();
     let arity = fs.params.len();
     let ret = fs.ret.ctype();
-    let address = if matches!(ret, CType::Float64) { FLOAT[arity] } else { INT[arity] };
-    CFunction::new(address, info(arity, ret))
+    let mut all = OVERLOADS.get_or_init(Default::default).lock().unwrap();
+    all.entry((arity, ret as u8))
+        .or_insert_with(|| {
+            let address = if matches!(ret, CType::Float64) { FLOAT[arity] } else { INT[arity] };
+            Overloads(Box::leak(Box::new([CFunction::new(address, info(arity, ret))])))
+        })
+        .0
 }

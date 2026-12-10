@@ -1,7 +1,7 @@
 //! `@nativescript/windows-v8`: NativeScript Windows runtime on V8.
 //!
 //! Reuses napi-android's `v8-api.cpp` (napi over V8's C++ API) compiled against the `v8` crate's
-//! bundled rusty_v8 (V8 14.7). Our v8 crate uses the default config (no pointer compression / no
+//! bundled rusty_v8 (V8 15.8). Our v8 crate uses the default config (no pointer compression / no
 //! sandbox), so the shim needs no ABI-matching defines. The Android bring-up (`jsr.cpp`) is
 //! replaced by `csrc/win_jsr.cpp`.
 

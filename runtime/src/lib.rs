@@ -4262,7 +4262,7 @@ fn create_ns_ctor_instance_object<'a>(
                  key: Local<v8::Name>,
                  val: Local<v8::Value>,
                  args: v8::PropertyCallbackArguments,
-                 mut _rv: v8::ReturnValue<()>|
+                 mut _rv: v8::ReturnValue<v8::Boolean>|
                  -> v8::Intercepted {
                     if !key.is_string() {
                         return v8::Intercepted::kNo;
@@ -4512,7 +4512,7 @@ fn create_ns_ctor_instance_object<'a>(
                     );
                     // Optimized callers of a simple signature skip the generic marshalling.
                     let fast = crate::winrt_fast::plan(method, !is_static);
-                    let cfn = fast.as_ref().map(|f| crate::winrt_fast::cfunction(f));
+                    let overloads = fast.as_ref().map(crate::winrt_fast::overloads);
                     declaration.fast = fast.map(std::rc::Rc::new);
 
                     let declaration = Box::into_raw(Box::new(declaration));
@@ -4599,8 +4599,8 @@ fn create_ns_ctor_instance_object<'a>(
                     }
 
                     let builder = FunctionTemplate::builder_raw(callback).data(ext.into());
-                    let func = match cfn {
-                        Some(cfn) => builder.build_fast(scope, &[cfn]),
+                    let func = match overloads {
+                        Some(overloads) => builder.build_fast(scope, overloads),
                         None => builder.build(scope),
                     };
 
@@ -7247,7 +7247,7 @@ fn create_ns_ctor_object<'a>(
                         .downcast_ref::<MethodDeclaration>()
                         .and_then(|method| crate::winrt_fast::plan(method, false))
                 };
-                let cfn = fast.as_ref().map(|f| crate::winrt_fast::cfunction(f));
+                let overloads = fast.as_ref().map(crate::winrt_fast::overloads);
                 unsafe { (**dec).fast = fast.map(std::rc::Rc::new) };
                 let ext = v8::External::new(scope, *dec as _);
                 let builder = v8::FunctionTemplate::builder(
@@ -7260,8 +7260,8 @@ fn create_ns_ctor_object<'a>(
                     },
                 )
                 .data(ext.into());
-                match cfn {
-                    Some(cfn) => builder.build_fast(scope, &[cfn]),
+                match overloads {
+                    Some(overloads) => builder.build_fast(scope, overloads),
                     None => builder.build(scope),
                 }
             } else {
@@ -7549,7 +7549,7 @@ fn handle_named_property_setter(
     key: Local<v8::Name>,
     value: Local<v8::Value>,
     args: v8::PropertyCallbackArguments,
-    mut _rv: v8::ReturnValue<()>,
+    mut _rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
     if NS_MEMOIZING.get() {
         return v8::Intercepted::kNo;
@@ -7985,7 +7985,7 @@ fn handle_indexed_property_setter(
     _index: u32,
     _value: v8::Local<v8::Value>,
     _args: v8::PropertyCallbackArguments,
-    mut _rv: v8::ReturnValue<()>,
+    mut _rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
     v8::Intercepted::kNo
 }

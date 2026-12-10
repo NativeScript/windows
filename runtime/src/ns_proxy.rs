@@ -323,7 +323,7 @@ pub(crate) fn handle_indexed_property_setter(
     _index: u32,
     _value: v8::Local<v8::Value>,
     _args: v8::PropertyCallbackArguments,
-    mut _rv: v8::ReturnValue<()>,
+    mut _rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
     v8::Intercepted::kNo
 }
@@ -953,7 +953,7 @@ pub(crate) fn handle_named_property_setter(
     key: Local<v8::Name>,
     value: Local<v8::Value>,
     args: v8::PropertyCallbackArguments,
-    mut _rv: v8::ReturnValue<()>,
+    mut _rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
     let this = args.holder();
     let Some(dec_field) = this.get_internal_field(scope, 0) else {
@@ -1505,7 +1505,7 @@ pub(crate) fn handle_instance_property_setter(
     key: Local<v8::Name>,
     value: Local<v8::Value>,
     args: v8::PropertyCallbackArguments,
-    mut _rv: v8::ReturnValue<()>,
+    mut _rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
     if !key.is_string() {
         return v8::Intercepted::kNo;

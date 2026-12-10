@@ -38,25 +38,29 @@ extern "C" fn fast_now(_receiver: v8::Local<v8::Value>) -> f64 {
 // The receiver slot is mandatory in V8's fast-call signatures.
 static FAST_NOW_ARGS: [CTypeInfo; 1] = [CTypeInfo::new(FastType::V8Value, Flags::empty())];
 
-/// `CFunctionInfo` embeds a raw pointer to the arg array, which blocks `Sync`.
-/// The pointee is a `'static` immutable array and V8 only reads it, so sharing
-/// is sound.
-struct SyncCFunctionInfo(CFunctionInfo);
-unsafe impl Sync for SyncCFunctionInfo {}
+/// `CFunctionInfo` and `CFunction` embed raw pointers, which block `Sync`. The
+/// pointees are `'static` and V8 only reads them, so sharing is sound.
+struct Shared<T>(T);
+unsafe impl<T> Sync for Shared<T> {}
 
-static FAST_NOW_INFO: SyncCFunctionInfo = SyncCFunctionInfo(CFunctionInfo::new(
+static FAST_NOW_INFO: Shared<CFunctionInfo> = Shared(CFunctionInfo::new(
     CTypeInfo::new(FastType::Float64, Flags::empty()),
     &FAST_NOW_ARGS,
     Int64Representation::Number,
 ));
+
+/// V8 keeps a pointer to a template's fast overloads, so they must be `'static`.
+static FAST_NOW: Shared<[CFunction; 1]> = Shared([CFunction::new(
+    fast_now as *const std::ffi::c_void,
+    &FAST_NOW_INFO.0,
+)]);
 
 /// Must run after context creation: `build_fast` requires a context-ful scope.
 pub fn install_fast_now(
     scope: &mut v8::ContextScope<v8::HandleScope<v8::Context>>,
     context: v8::Local<v8::Context>,
 ) {
-    let fast = CFunction::new(fast_now as *const std::ffi::c_void, &FAST_NOW_INFO.0);
-    let tmpl = v8::FunctionTemplate::builder(handle_now).build_fast(scope, &[fast]);
+    let tmpl = v8::FunctionTemplate::builder(handle_now).build_fast(scope, &FAST_NOW.0);
     let Some(func) = tmpl.get_function(scope) else {
         return;
     };
