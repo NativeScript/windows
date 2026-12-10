@@ -24,8 +24,9 @@ napi_shim = ["dep:napi", "dep:runtime", "dep:ns-windows-common", "dep:ns-windows
 # QuickJS as a drop-in replacement for the classic runtime. Selected by `build.ps1 -Engine quickjs`.
 host_dll = ["napi_shim"]
 # Xbox (@nativescript/xbox-quickjs, UWP on a Dev Mode console): the desktop-only DLLs delay-loaded
-# (build.rs). QuickJS is an interpreter, so it needs no JIT changes.
-xbox = ["host_dll"]
+# (build.rs), and no message pumping during HTTP imports. QuickJS is an interpreter, so it needs
+# no JIT changes.
+xbox = ["host_dll", "runtime?/uwp"]
 
 [dependencies]
 # napi-rs: its `Env` operates against the shim's napi_env (Env::from_raw).

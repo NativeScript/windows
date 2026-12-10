@@ -66,9 +66,8 @@ namespace __PROJECT_NAME__
         }
 
     #if DEBUG
-        // Engine runtimes (@nativescript/windows-<engine>) only: a debug host always allows
-        // dev-server modules (Vite HMR). The classic runtime derives this from its devtools build
-        // and doesn't export it.
+        // A debug host always allows dev-server modules (Vite HMR). The classic runtime's devtools
+        // build is one already; older classic runtimes don't export this.
         [DllImport(NativeScriptLibrary, EntryPoint = nameof(runtime_set_debug_build))]
         private static extern void runtime_set_debug_build(int debug);
 

@@ -88,6 +88,9 @@ module_runner = ["napi_engine", "dep:oxc", "dep:oxc_transformer_plugins"]
 # Always run V8 with --jitless (Xbox and other no-dynamic-code targets). Without it the runtime
 # still switches to jitless when the process cannot make memory executable (see jit_policy.rs).
 jitless = []
+# A UWP app (Xbox): the host runs JS from its own dispatcher work items, so HTTP imports never pump
+# Win32 messages (`esm_http::pumping`), which would re-enter XAML on the view thread.
+uwp = []
 # Node's half of Node-API (node_api.rs: threadsafe functions, async work, buffers, …) exported
 # from nativescript.dll, so `.node` addons load on a napi engine. The engine packages enable it;
 # the windows-napi addon must not, since it runs inside Node, which already provides that half (and

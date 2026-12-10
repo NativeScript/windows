@@ -386,9 +386,10 @@ pub fn set_dev_boot_complete(done: bool) {
     DEV_BOOT_COMPLETE.store(done, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Until dev boot completes, runs `fetch` off-thread and pumps messages meanwhile.
+/// Until dev boot completes, runs `fetch` off-thread and pumps messages meanwhile. Never in a UWP
+/// app: pumping its XAML view thread from inside a dispatcher work item stalls the app.
 fn pumping<R: Send>(fetch: impl FnOnce() -> R + Send) -> R {
-    if !is_debug_build() || DEV_BOOT_COMPLETE.load(std::sync::atomic::Ordering::Relaxed) || PUMPING.get() {
+    if cfg!(feature = "uwp") || !is_debug_build() || DEV_BOOT_COMPLETE.load(std::sync::atomic::Ordering::Relaxed) || PUMPING.get() {
         return fetch();
     }
     use windows::core::PCWSTR;
