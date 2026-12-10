@@ -61,6 +61,21 @@ fn info(args: &[CType], ret: CType) -> &'static CFunctionInfo {
         .0
 }
 
+struct Overloads(&'static [CFunction]);
+// written once, then only read by V8
+unsafe impl Send for Overloads {}
+
+/// V8 keeps a pointer to a template's fast overloads, so they must be `'static`: one leaked
+/// slice per trampoline and signature, like `info`.
+fn overloads(address: *const c_void, info: &'static CFunctionInfo) -> &'static [CFunction] {
+    static OVERLOADS: OnceLock<Mutex<HashMap<(usize, usize), Overloads>>> = OnceLock::new();
+    let key = (address as usize, info as *const CFunctionInfo as usize);
+    let mut all = OVERLOADS.get_or_init(Default::default).lock().unwrap();
+    all.entry(key)
+        .or_insert_with(|| Overloads(Box::leak(Box::new([CFunction::new(address, info)]))))
+        .0
+}
+
 #[inline(always)]
 unsafe fn prepared_of(data: v8::Local<v8::Value>) -> &'static Prepared {
     let ext = unsafe { v8::Local::<v8::External>::cast_unchecked(data) };
@@ -374,11 +389,11 @@ pub(crate) fn make_fast_bound_function<'a>(
         (true, false) => FLOAT_INT[arity],
         (true, true) => FLOAT_FLOAT[arity],
     };
-    let cfn = CFunction::new(address, info(&ctypes, ret_ctype));
+    let fast = overloads(address, info(&ctypes, ret_ctype));
 
     let ext = v8::External::new(scope, p as *const Prepared as *mut c_void);
     let tmpl = v8::FunctionTemplate::builder(slow_call)
         .data(ext.into())
-        .build_fast(scope, &[cfn]);
+        .build_fast(scope, fast);
     tmpl.get_function(scope)
 }

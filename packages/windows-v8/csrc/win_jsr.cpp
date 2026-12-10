@@ -2,7 +2,7 @@
 // Android/JNI-coupled jsr.cpp. Creates a V8 platform + isolate + context and wraps them in the
 // shim's `napi_env__`. Single-threaded host: the isolate/context/handle-scope are entered once and
 // kept open for the process lifetime (like the Hermes host's env scope), so napi calls from Rust
-// work without per-call scope wrapping. Built against the `v8` crate's V8 14.7 headers; our v8 crate
+// work without per-call scope wrapping. Built against the `v8` crate's V8 15.8 headers; our v8 crate
 // uses the default config (NO pointer compression / NO sandbox), so there is no ABI-define matching.
 
 #include "v8-api.h"        // napi_env__, plus napi types

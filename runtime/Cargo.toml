@@ -12,7 +12,7 @@ regex = "1.10"
 anyhow = "1.0"
 libffi = "5.1.0"
 # The classic engine (`classic` feature). The napi engines build without it and never link V8.
-v8 = { version = "147", optional = true }
+v8 = { version = "158", optional = true }
 # Node-API over the classic engine's V8, for loading native addons (`runtime::native_addons`).
 napi-v8-shim = { path = "../napi-v8-shim", optional = true }
 chrono = "0.4"

@@ -626,7 +626,7 @@ fn build_version_json(ws_url: &str) -> String {
     serde_json::json!({
         "Browser": "NativeScript/1.0",
         "Protocol-Version": "1.3",
-        "V8-Version": "14.7",
+        "V8-Version": "15.8",
         "webSocketDebuggerUrl": ws_url
     })
     .to_string()
