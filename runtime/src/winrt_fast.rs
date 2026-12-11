@@ -2,12 +2,14 @@
 //! numbers, booleans, strings and runtime objects in, a number, boolean or nothing out.
 //!
 //! The overload has no fallback, so a method qualifies only when every parameter is one of
-//! those, decided from metadata when the function template is built.
+//! those, decided from metadata when the function template is built. A method that returns a
+//! string or an object can't have one (a fast call can't allocate), but its slow callback takes
+//! the same short path through [`call_slow`], as does a fast method called from unoptimized code.
 
 use crate::method_call::{MethodCall, PointerPlan, PreparedCall};
 use crate::value::{ffi_parse_query_interface_arg, StringRef};
 use crate::win32_call::{call_registers, Kind, MAX_ARGS};
-use crate::DeclarationFFI;
+use crate::{DeclarationFFI, ReturnKind};
 use metadata::declarations::method_declaration::MethodDeclaration;
 use metadata::declarations::parameter_declaration::ParameterDeclaration;
 use metadata::signature::Signature;
@@ -27,7 +29,6 @@ enum Param {
     Object(GUID),
 }
 
-#[derive(Clone, Copy, PartialEq)]
 enum Ret {
     Void,
     Bool,
@@ -35,17 +36,21 @@ enum Ret {
     U32,
     F32,
     F64,
+    Str,
+    Object(ReturnKind),
 }
 
 impl Ret {
-    fn ctype(self) -> CType {
-        match self {
+    /// The fast overload's return type, or `None` when only the slow callback can return it.
+    fn ctype(&self) -> Option<CType> {
+        Some(match self {
             Ret::Void => CType::Void,
             Ret::Bool => CType::Bool,
             Ret::I32 => CType::Int32,
             Ret::U32 => CType::Uint32,
             Ret::F32 | Ret::F64 => CType::Float64,
-        }
+            Ret::Str | Ret::Object(_) => return None,
+        })
     }
 }
 
@@ -115,7 +120,13 @@ fn ret_of(signature: &str) -> Option<Ret> {
         "UInt32" => Ret::U32,
         "Single" => Ret::F32,
         "Double" => Ret::F64,
-        _ => return None,
+        "String" => Ret::Str,
+        _ => match crate::classify_return(signature, false) {
+            kind @ (ReturnKind::Object { .. } | ReturnKind::InterfaceObject { .. } | ReturnKind::DynamicObject) => {
+                Ret::Object(kind)
+            }
+            _ => return None,
+        },
     })
 }
 
@@ -146,7 +157,7 @@ pub(crate) fn plan(method: &MethodDeclaration, instance: bool) -> Option<FastMet
             Param::Str | Param::Object(_) => Kind::Pointer,
         });
     }
-    if ret != Ret::Void {
+    if !matches!(ret, Ret::Void) {
         kinds.push(Kind::Pointer);
     }
     Some(FastMethod {
@@ -191,42 +202,41 @@ fn throw(scope: &mut v8::PinScope<'_, '_>, message: &str) {
     }
 }
 
-#[inline(never)]
-unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u64 {
-    let opts = unsafe { &*opts };
-    v8::callback_scope!(unsafe scope, opts);
-    let ext = unsafe { v8::Local::<v8::External>::cast_unchecked(opts.data) };
-    let dec = unsafe { &*(ext.value() as *const DeclarationFFI) };
-    let Some(fs) = dec.fast.as_deref().and_then(|set| set.for_arity(raw.len())) else { return 0 };
+/// Calls `fs` with `arg(i)` for each parameter: the raw return word, or `None` once a JS
+/// exception is thrown.
+unsafe fn run<'s, 'a>(
+    scope: &mut v8::PinScope<'s, '_>,
+    dec: &DeclarationFFI,
+    fs: &FastMethod,
+    recv: v8::Local<'a, v8::Value>,
+    arg: impl Fn(usize) -> v8::Local<'a, v8::Value>,
+) -> Option<u64> {
     // The interface and vtable slot: the receiver's for an instance method (as the slow
     // callback resolves them), else the static call prepared on the class factory.
     let _call: Option<MethodCall>;
     let (interface, func) = if fs.instance {
-        let recv = unsafe { local_from_raw(recv) };
         let Ok(this) = v8::Local::<v8::Object>::try_from(recv) else {
             throw(scope, "Illegal invocation");
-            return 0;
+            return None;
         };
         // A wrapper receiver once the slot is known: the interface pointer is borrowed from
         // the wrapper's QI cache (alive while `this` is), the function read from its vtable.
         let wrapper = fs.slot.get().and_then(|slot| Some((crate::ns_proxy::this_wrapper(scope, this)?, slot)));
         if let Some((ffi, (iid, index))) = wrapper {
             _call = None;
-            let Some(instance) = ffi.instance.as_ref() else { return 0 };
+            let instance = ffi.instance.as_ref()?;
             let Some(ptr) = ffi.qi.interface(instance, &iid) else {
                 throw(scope, "The object does not implement this method's interface");
-                return 0;
+                return None;
             };
             let vtable = unsafe { *(ptr as *const *const *mut c_void) };
             (ptr, unsafe { *vtable.add(index) })
         } else {
             let method = &fs.method;
-            let Some(call) = crate::ns_proxy::receiver_method_call(scope, this, dec, method, method.is_sealed()) else {
-                return 0;
-            };
+            let call = crate::ns_proxy::receiver_method_call(scope, this, dec, method, method.is_sealed())?;
             if call.init_failed() {
                 throw(scope, "The object does not implement this method's interface");
-                return 0;
+                return None;
             }
             fs.slot.set(call.slot());
             let target = (call.raw_interface(), call.vtable_func());
@@ -243,12 +253,12 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
                     Ok(f) => f,
                     Err(e) => {
                         throw(scope, &format!("Failed to resolve WinRT static method factory: {}", e.message()));
-                        return 0;
+                        return None;
                     }
                 };
                 let Some(prepared) = MethodCall::prepare(method, method.is_sealed(), factory, false) else {
                     throw(scope, "Failed to prepare WinRT static method");
-                    return 0;
+                    return None;
                 };
                 fs.prepared.get_or_init(|| prepared)
             }
@@ -260,12 +270,12 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
     let mut refs: SmallVec<[StringRef; 2]> = SmallVec::new();
     let mut guards: SmallVec<[windows::core::IUnknown; 2]> = SmallVec::new();
     for (i, p) in fs.params.iter().enumerate() {
-        let v = unsafe { local_from_raw(raw[i]) };
+        let v = arg(i);
         words[i + 1] = match p {
             Param::Number(kind) => kind.word_from_f64(v.number_value(scope).unwrap_or(0.0)),
             Param::Bool => v.boolean_value(scope) as u64,
             Param::Str => {
-                let Some(s) = v.to_string(scope) else { return 0 };
+                let s = v.to_string(scope)?;
                 refs.push(StringRef::default());
                 refs.last_mut().unwrap().reference(scope, s) as u64
             }
@@ -276,29 +286,83 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
                 }
                 Err(e) => {
                     throw(scope, &format!("argument {}: {e}", i + 1));
-                    return 0;
+                    return None;
                 }
             },
         };
     }
     let mut out = 0u64;
     let arity = fs.kinds.len();
-    if fs.ret != Ret::Void {
+    if !matches!(fs.ret, Ret::Void) {
         words[arity - 1] = &mut out as *mut u64 as u64;
     }
     let hr = unsafe { call_registers(func as usize, &fs.kinds, &words, false) } as i32;
     drop(guards);
     if hr < 0 {
         throw(scope, &crate::error::format_hresult_message(windows::core::HRESULT(hr)));
-        return 0;
+        return None;
     }
+    Some(out)
+}
+
+#[inline(never)]
+unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u64 {
+    let opts = unsafe { &*opts };
+    v8::callback_scope!(unsafe scope, opts);
+    let ext = unsafe { v8::Local::<v8::External>::cast_unchecked(opts.data) };
+    let dec = unsafe { &*(ext.value() as *const DeclarationFFI) };
+    let Some(fs) = dec.fast.as_deref().and_then(|set| set.for_arity(raw.len())) else { return 0 };
+    let recv = unsafe { local_from_raw(recv) };
+    let Some(out) = (unsafe { run(scope, dec, fs, recv, |i| local_from_raw(raw[i])) }) else { return 0 };
     match fs.ret {
-        Ret::Void => 0,
+        Ret::Void | Ret::Str | Ret::Object(_) => 0,
         Ret::Bool => (out as u8 != 0) as u64,
         Ret::I32 | Ret::U32 => out as u32 as u64,
         Ret::F32 => (f32::from_bits(out as u32) as f64).to_bits(),
         Ret::F64 => out,
     }
+}
+
+/// The slow callback's short path: a call with exactly the planned arguments runs like a fast
+/// one, whatever it returns. False when the generic path has to take the call.
+pub(crate) fn call_slow(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    retval: &mut v8::ReturnValue<'_>,
+    dec: &DeclarationFFI,
+) -> bool {
+    let arity = args.length() as usize;
+    let Some(fs) = dec.fast.as_deref().and_then(|set| set.for_arity(arity)) else { return false };
+    // Anything the generic path would convert differently, or reject, stays there.
+    let plain = fs.params.iter().enumerate().all(|(i, p)| {
+        let v = args.get(i as i32);
+        match p {
+            Param::Number(_) => v.is_number(),
+            Param::Bool => v.is_boolean(),
+            Param::Str => v.is_string(),
+            Param::Object(_) => v.is_object(),
+        }
+    });
+    if !plain || (fs.instance && crate::ns_proxy::this_wrapper(scope, args.this()).is_none()) {
+        return false;
+    }
+    let Some(out) = (unsafe { run(scope, dec, fs, args.this().into(), |i| args.get(i as i32)) }) else {
+        return true;
+    };
+    match &fs.ret {
+        Ret::Void => {}
+        Ret::Bool => retval.set_bool(out as u8 != 0),
+        Ret::I32 => retval.set_int32(out as u32 as i32),
+        Ret::U32 => retval.set_uint32(out as u32),
+        Ret::F32 => retval.set_double(f32::from_bits(out as u32) as f64),
+        Ret::F64 => retval.set_double(f64::from_bits(out)),
+        // The slot holds a new HSTRING, which the conversion takes and frees.
+        Ret::Str => retval.set(unsafe {
+            crate::value::read_value_from_ptr(&out as *const u64 as *const c_void, scope, crate::value::NativeType::String)
+        }),
+        Ret::Object(kind) => retval.set(crate::return_value_from_kind(kind, out as *mut c_void, dec.parent.clone(), scope)),
+    }
+    true
 }
 
 macro_rules! trampolines {
@@ -331,23 +395,26 @@ unsafe impl Send for Overloads {}
 
 /// The fast overloads of a planned function, one per arity; the template's data stays its
 /// `DeclarationFFI`. V8 keeps a pointer to a template's overloads, so they must be `'static`: one
-/// leaked slice per combination of arities and return types, like `info`.
-pub(crate) fn overloads(set: &FastSet) -> &'static [CFunction] {
+/// leaked slice per combination of arities and return types, like `info`. V8 only takes an
+/// overload whose arity matches the call, so the methods that can't be fast are just left out.
+pub(crate) fn overloads(set: &FastSet) -> Option<&'static [CFunction]> {
     static OVERLOADS: OnceLock<Mutex<HashMap<SmallVec<[(usize, u8); 2]>, Overloads>>> = OnceLock::new();
-    let key: SmallVec<[(usize, u8); 2]> = set.0.iter().map(|f| (f.params.len(), f.ret.ctype() as u8)).collect();
+    let signatures: SmallVec<[(usize, CType); 2]> =
+        set.0.iter().filter_map(|f| Some((f.params.len(), f.ret.ctype()?))).collect();
+    if signatures.is_empty() {
+        return None;
+    }
+    let key = signatures.iter().map(|&(arity, ret)| (arity, ret as u8)).collect();
     let mut all = OVERLOADS.get_or_init(Default::default).lock().unwrap();
-    all.entry(key)
-        .or_insert_with(|| {
-            let functions: Vec<CFunction> = set
-                .0
-                .iter()
-                .map(|f| {
-                    let (arity, ret) = (f.params.len(), f.ret.ctype());
-                    let address = if matches!(ret, CType::Float64) { FLOAT[arity] } else { INT[arity] };
-                    CFunction::new(address, info(arity, ret))
-                })
-                .collect();
-            Overloads(Box::leak(functions.into_boxed_slice()))
-        })
-        .0
+    let overloads = all.entry(key).or_insert_with(|| {
+        let functions: Vec<CFunction> = signatures
+            .iter()
+            .map(|&(arity, ret)| {
+                let address = if matches!(ret, CType::Float64) { FLOAT[arity] } else { INT[arity] };
+                CFunction::new(address, info(arity, ret))
+            })
+            .collect();
+        Overloads(Box::leak(functions.into_boxed_slice()))
+    });
+    Some(overloads.0)
 }
