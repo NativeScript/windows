@@ -3116,3 +3116,32 @@ fn collected_agile_objects_are_released_without_a_pump() {
     );
     assert_eq!(crate::wrapper_cache::collected_len(), 0);
 }
+
+#[test]
+fn string_and_object_returns_take_the_short_path() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const J = Windows.Data.Json;
+            const obj = J.JsonObject.Parse('{"k":1.5,"s":"x","o":{"a":1}}');
+            const uri = new Windows.Foundation.Uri('https://example.com/a?b=c');
+            for (let i = 0; i < 20000; i++) {
+                if (obj.GetNamedString('s') !== 'x') return `GetNamedString at ${i}`;
+                const v = obj.GetNamedValue('k');
+                if (!(v instanceof J.JsonValue) || v.GetNumber() !== 1.5) return `GetNamedValue at ${i}`;
+                if (obj.GetNamedObject('o').GetNamedNumber('a') !== 1) return `GetNamedObject at ${i}`;
+                if (J.JsonValue.CreateStringValue('y').GetString() !== 'y') return `CreateStringValue at ${i}`;
+                if (uri.Path !== '/a' || uri.Query !== '?b=c') return `Uri at ${i}`;
+            }
+            if (J.JsonValue.CreateStringValue('').GetString() !== '') return 'empty string';
+            try {
+                obj.GetNamedString('missing');
+                return 'a missing key did not throw';
+            } catch {}
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}

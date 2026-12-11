@@ -4388,7 +4388,7 @@ fn create_ns_ctor_instance_object<'a>(
                     );
                     // Optimized callers of a simple signature skip the generic marshalling.
                     let fast = crate::winrt_fast::plan_overloads(method, !is_static);
-                    let overloads = fast.as_ref().map(crate::winrt_fast::overloads);
+                    let overloads = fast.as_ref().and_then(crate::winrt_fast::overloads);
                     declaration.fast = fast.map(std::rc::Rc::new);
 
                     let declaration = Box::into_raw(Box::new(declaration));
@@ -4409,6 +4409,10 @@ fn create_ns_ctor_instance_object<'a>(
                         let dec = dec.value() as *mut DeclarationFFI;
 
                         let dec = unsafe { &*dec };
+
+                        if crate::winrt_fast::call_slow(scope, &args, &mut retval, dec) {
+                            return;
+                        }
 
                         let lock = dec.read();
 
@@ -4523,7 +4527,7 @@ fn create_ns_ctor_instance_object<'a>(
                     // Optimized reads and writes of a simple type skip the generic marshalling.
                     let getter_fast = crate::winrt_fast::plan(property.getter(), !is_static)
                         .map(crate::winrt_fast::FastSet::single);
-                    let getter_overloads = getter_fast.as_ref().map(crate::winrt_fast::overloads);
+                    let getter_overloads = getter_fast.as_ref().and_then(crate::winrt_fast::overloads);
                     let mut getter_declaration = declaration.clone();
                     getter_declaration.fast = getter_fast.map(std::rc::Rc::new);
 
@@ -4540,6 +4544,10 @@ fn create_ns_ctor_instance_object<'a>(
                             let dec = dec.value() as *mut DeclarationFFI;
 
                             let dec = unsafe { &*dec };
+
+                            if crate::winrt_fast::call_slow(scope, &args, &mut retval, dec) {
+                                return;
+                            }
 
                             let lock = dec.read();
 
@@ -4610,7 +4618,7 @@ fn create_ns_ctor_instance_object<'a>(
                     if let Some(setter_method) = property.setter() {
                         let setter_fast = crate::winrt_fast::plan(setter_method, !is_static)
                             .map(crate::winrt_fast::FastSet::single);
-                        let setter_overloads = setter_fast.as_ref().map(crate::winrt_fast::overloads);
+                        let setter_overloads = setter_fast.as_ref().and_then(crate::winrt_fast::overloads);
                         let mut setter_declaration = declaration;
                         setter_declaration.fast = setter_fast.map(std::rc::Rc::new);
 
@@ -4622,10 +4630,13 @@ fn create_ns_ctor_instance_object<'a>(
                         let setter_builder = FunctionTemplate::builder(
                             |scope: &mut v8::PinScope<'_, '_>,
                              args: v8::FunctionCallbackArguments,
-                             _retval: v8::ReturnValue| {
+                             mut retval: v8::ReturnValue| {
                                 let dec = unsafe { args.data().cast::<v8::External>() };
                                 let dec = dec.value() as *mut DeclarationFFI;
                                 let dec = unsafe { &*dec };
+                                if crate::winrt_fast::call_slow(scope, &args, &mut retval, dec) {
+                                    return;
+                                }
                                 let lock = dec.read();
                                 let Some(prop) =
                                     lock.as_any().downcast_ref::<PropertyDeclaration>()
@@ -7183,7 +7194,7 @@ fn create_ns_ctor_object<'a>(
                         .downcast_ref::<MethodDeclaration>()
                         .and_then(|method| crate::winrt_fast::plan(method, false).map(crate::winrt_fast::FastSet::single))
                 };
-                let overloads = fast.as_ref().map(crate::winrt_fast::overloads);
+                let overloads = fast.as_ref().and_then(crate::winrt_fast::overloads);
                 unsafe { (**dec).fast = fast.map(std::rc::Rc::new) };
                 let ext = v8::External::new(scope, *dec as _);
                 let builder = v8::FunctionTemplate::builder(
@@ -7192,6 +7203,9 @@ fn create_ns_ctor_object<'a>(
                      mut retval: v8::ReturnValue| {
                         let dec = unsafe { args.data().cast::<v8::External>() };
                         let dec = unsafe { &*(dec.value() as *mut DeclarationFFI) };
+                        if crate::winrt_fast::call_slow(scope, &args, &mut retval, dec) {
+                            return;
+                        }
                         call_static_method(scope, &args, &mut retval, dec);
                     },
                 )
