@@ -129,6 +129,34 @@ fn dynamic_import_waits_for_top_level_await() {
 }
 
 #[test]
+fn dynamic_import_during_top_level_evaluation_of_a_module_it_imports() {
+    // Vite code splitting: the entry imports a chunk at its top level, and the chunk imports
+    // shared bindings back from the still evaluating entry.
+    let dir = app_dir(
+        "dyn-reentrant",
+        &[
+            (
+                "bundle.mjs",
+                "export const shared = 'shared';\n\
+                 globalThis.__order = ['entry'];\n\
+                 import('./bootstrap.mjs').then((m) => globalThis.__r = m.value, (e) => globalThis.__r = 'rejected:' + e);\n\
+                 globalThis.__order.push('entry-end');",
+            ),
+            (
+                "bootstrap.mjs",
+                "import { shared } from './bundle.mjs';\n\
+                 globalThis.__order.push('bootstrap');\n\
+                 export const value = shared + '-bootstrap';",
+            ),
+        ],
+    );
+    let mut runtime = Runtime::new(".");
+    run_entry(&mut runtime, &dir, "bundle.mjs");
+    assert_eq!(eval(&mut runtime, "globalThis.__r"), "shared-bootstrap");
+    assert_eq!(eval(&mut runtime, "globalThis.__order.join()"), "entry,entry-end,bootstrap");
+}
+
+#[test]
 fn entry_passed_by_file_name_is_found_in_app_dir() {
     // Hosts pass `Path.GetFileName(entry)`; the runtime looks under <app_root>/app.
     let root = app_dir(
