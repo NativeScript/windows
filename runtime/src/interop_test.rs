@@ -2848,6 +2848,75 @@ fn fast_calls_pick_the_overload_by_argument_count() {
 }
 
 #[test]
+fn class_property_accessors_run_fast_and_check_their_receiver() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const DF = Windows.Globalization.NumberFormatting.DecimalFormatter;
+            const a = new DF(), b = new DF();
+            // hot enough for the optimized code to inline the fast API accessors
+            for (let i = 0; i < 50000; i++) {
+                const n = (i & 3) + 1;
+                a.IntegerDigits = n;
+                b.IsGrouped = (i & 1) === 0;
+                if (a.IntegerDigits !== n) return `IntegerDigits at ${i}`;
+                if (b.IsGrouped !== ((i & 1) === 0)) return `IsGrouped at ${i}`;
+            }
+            const digits = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(a), 'IntegerDigits');
+            const uri = new Windows.Foundation.Uri('https://example.com');
+            try {
+                digits.get.call(uri);
+                return 'IntegerDigits read from a Uri';
+            } catch (_) {}
+            try {
+                digits.set.call(uri, 2);
+                return 'IntegerDigits written to a Uri';
+            } catch (_) {}
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
+fn class_wrappers_resolve_overload_public_names_and_keep_expandos() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const DF = Windows.Globalization.NumberFormatting.DecimalFormatter;
+            const a = new DF(), b = new DF();
+            // Format is only the public name of the FormatInt/FormatUInt/FormatDouble overloads
+            if (!String(a.Format(2)).includes('2')) return `Format(2) gave ${a.Format(2)}`;
+            a.expando = 5;
+            if (a.expando !== 5 || b.expando !== undefined) return 'expando';
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
+fn class_events_are_prototype_accessors() {
+    run_js_assert(
+        "class_events_are_prototype_accessors",
+        r#"
+            const ps = new Windows.Foundation.Collections.PropertySet();
+            if (ps.MapChanged !== null) throw new Error('MapChanged before assignment');
+            let fired = 0;
+            const handler = () => { fired++; };
+            ps.MapChanged = handler;
+            ps.Insert('k', 1);
+            if (fired !== 1) throw new Error(`MapChanged fired ${fired} times`);
+            if (ps.MapChanged !== handler) throw new Error('MapChanged read back');
+        "#,
+    );
+}
+
+#[test]
 fn struct_buffers_must_cover_the_struct() {
     run_js_assert(
         "struct_buffers_must_cover_the_struct",

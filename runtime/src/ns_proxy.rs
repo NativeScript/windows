@@ -311,6 +311,16 @@ pub(crate) fn receiver_property_call(
     PropertyCall::new(property, is_setter, instance, false)
 }
 
+/// Throws for a wrapper `this` without the accessor's interface, as the fast API path does,
+/// once [`receiver_property_call`] gives `None`.
+pub(crate) fn reject_property_receiver(scope: &mut v8::PinScope<'_, '_>, this: v8::Local<v8::Object>) {
+    if this_wrapper(scope, this).is_some() {
+        let msg = v8::String::new(scope, "The object does not implement this property's interface").unwrap();
+        let err = v8::Exception::error(scope, msg);
+        scope.throw_exception(err);
+    }
+}
+
 pub(crate) fn handle_ns_func(
     _scope: &mut v8::PinScope<'_, '_>,
     _args: v8::FunctionCallbackArguments,

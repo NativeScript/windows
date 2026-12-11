@@ -1039,6 +1039,48 @@ fn class_has_member_named(class_declaration: &ClassDeclaration, name: &str) -> b
     class_method_matches(class_declaration, name) || class_property_matches(class_declaration, name)
 }
 
+/// An event accessor's callback data: the event and its add/remove methods.
+#[cfg(feature = "classic")]
+struct EventAccessor {
+    name: String,
+    add_method: MethodDeclaration,
+    remove_method: MethodDeclaration,
+}
+
+/// Every event of a class with its add and remove methods, the first declaration of a name
+/// winning, in `find_event_methods` order.
+#[cfg(feature = "classic")]
+fn class_events(class_declaration: &ClassDeclaration) -> Vec<(String, MethodDeclaration, MethodDeclaration)> {
+    let mut out: Vec<(String, MethodDeclaration, MethodDeclaration)> = Vec::new();
+    let mut add = |events: &[EventDeclaration]| {
+        for e in events {
+            if !out.iter().any(|(n, _, _)| n == e.name()) {
+                out.push((e.name().to_string(), e.add_method().clone(), e.remove_method().clone()));
+            }
+        }
+    };
+    add(class_declaration.events());
+    if let Some(di) = class_declaration.default_interface() {
+        add(di.events());
+    }
+    for iface in class_declaration.implemented_interfaces() {
+        add(iface.events());
+    }
+    if !class_declaration.base_full_name().is_empty() {
+        if let Some(base_decl) = MetadataReader::find_by_name(class_declaration.base_full_name()) {
+            let lock = base_decl.read();
+            if let Some(base) = lock.as_any().downcast_ref::<ClassDeclaration>() {
+                for event in class_events(base) {
+                    if !out.iter().any(|(n, _, _)| *n == event.0) {
+                        out.push(event);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(feature = "classic")]
 fn find_event_methods(
     class_declaration: &ClassDeclaration,
@@ -3503,19 +3545,20 @@ fn create_ns_ctor_instance_object<'a>(
     )));
     let ext = v8::External::new(scope, declaration_ffi as _);
 
+    let kind = declaration.read().kind();
     let interceptor_flags = if matches!(
-        declaration.read().kind(),
-        DeclarationKind::Class
-            | DeclarationKind::Interface
-            | DeclarationKind::GenericInterfaceInstance
+        kind,
+        DeclarationKind::Interface | DeclarationKind::GenericInterfaceInstance
     ) {
         v8::PropertyHandlerFlags::NON_MASKING | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS
     } else {
         v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS
     };
 
-    object_tmpl.set_named_property_handler(
-        v8::NamedPropertyHandlerConfiguration::new()
+    // Class wrappers get no named interceptor: every member (methods, properties, events) is on
+    // the prototype, and an interceptor on the map, even a non-masking one, keeps TurboFan from
+    // inlining any property access on it, fast API accessors included.
+    let named_handler = v8::NamedPropertyHandlerConfiguration::new()
             .getter(
                 |scope: &mut v8::PinScope<'_, '_>,
                  key: Local<v8::Name>,
@@ -3987,273 +4030,12 @@ fn create_ns_ctor_instance_object<'a>(
                         return v8::Intercepted::kNo;
                     }
 
-                    let Some(clazz) = lock.as_any().downcast_ref::<ClassDeclaration>() else {
-                        if crate::class_helpers::find_interface_event_methods(&*lock, &name)
-                            .is_some()
-                        {
-                            let handler = crate::ns_proxy::read_winrt_event(
-                                scope,
-                                dec.instance.as_ref(),
-                                &name,
-                            );
-                            rv.set(handler);
-                            return v8::Intercepted::kYes;
-                        }
-                        return v8::Intercepted::kNo;
-                    };
-
-                    // If a JS-assigned override exists in the per-instance store, return it.
-                    // Use the holder (where the property was found) to access the side-store map.
-                    let this = holder;
-                    if let Some(store) = crate::ns_proxy::SideStore::of(scope, this) {
-                        if let Some(cache) = store.get(scope, key.into()) {
-                            if !cache.is_null_or_undefined() {
-                                rv.set(cache);
-                                return v8::Intercepted::kYes;
-                            }
-                        }
-                    }
-
-                    if let Some(property) = find_class_property(clazz, &name) {
-                        let Some(mut property_call) = crate::ns_proxy::receiver_property_call(scope, args.this_object(), dec, &property, false) else {
-                            return v8::Intercepted::kNo;
-                        };
-                        let (ret, result, _outs) = property_call.call_with_values(scope, &[]);
-
-                        if ret.is_err() {
-                            let detail = format!(
-                                "Property get '{}' failed: {} (0x{:08X})",
-                                name,
-                                ret.message(),
-                                ret.0 as u32
-                            );
-                            let message = v8::String::new(scope, &detail).unwrap();
-                            let error = v8::Exception::error(scope, message);
-                            scope.throw_exception(error);
-                            return v8::Intercepted::kYes;
-                        }
-
-                        if property_call.is_void() {
-                            rv.set_undefined();
-                            return v8::Intercepted::kYes;
-                        }
-
-                        let return_sig = property_call.return_type().to_string();
-                        if return_sig.contains('.') {
-                            if let Some(declaration) =
-                                MetadataReader::find_by_name(return_sig.as_str())
-                            {
-                                let ret: Local<v8::Value> =
-                                    if matches!(declaration.read().kind(), DeclarationKind::Struct)
-                                    {
-                                        create_struct_object_from_raw(declaration, result, scope)
-                                            .into()
-                                    } else if result.is_null() {
-                                        v8::null(scope).into()
-                                    } else {
-                                        let instance = unsafe { IUnknown::from_raw(result) };
-                                        create_ns_ctor_instance_object(
-                                            return_sig.as_str(),
-                                            None,
-                                            None,
-                                            declaration,
-                                            Some(instance),
-                                            scope,
-                                        )
-                                        .into()
-                                    };
-                                rv.set(ret);
-                                return v8::Intercepted::kYes;
-                            }
-                        }
-
-                        if let Ok(return_type) = NativeType::try_from(return_sig.as_str()) {
-                            unsafe {
-                                set_ret_val(result, scope, rv, return_type);
-                            }
-                            return v8::Intercepted::kYes;
-                        }
-
-                        return v8::Intercepted::kNo;
-                    }
-
-                    if let Some(method) = find_class_method(clazz, &name) {
-
-                        crate::class_helpers::register_overload_siblings(clazz, &name, &method);
-                        let declaration = Arc::new(RwLock::new(method.clone()));
-                        let declaration = Box::into_raw(Box::new(
-                            DeclarationFFI::new_with_instance(declaration, dec.instance.clone()),
-                        ));
-                        let ext = v8::External::new(scope, declaration as _);
-
-                        let builder = v8::Function::builder(
-                            |scope: &mut v8::PinScope<'_, '_>,
-                             args: v8::FunctionCallbackArguments,
-                             mut retval: v8::ReturnValue| {
-                                let dec = unsafe { args.data().cast::<v8::External>() };
-                                let dec = dec.value() as *mut DeclarationFFI;
-                                let dec = unsafe { &*dec };
-                                let lock = dec.read();
-                                let Some(method) =
-                                    lock.as_any().downcast_ref::<MethodDeclaration>()
-                                else {
-                                    return;
-                                };
-                                let alt = crate::class_helpers::overload_for_call(method, scope, &args);
-                                let method = alt.as_deref().unwrap_or(method);
-                                let Some(mut method) = crate::ns_proxy::receiver_method_call(scope, args.this_object(), dec, method, method.is_sealed()) else {
-                                    return;
-                                };
-                                let (ret, result, outs) = method.call(scope, &args);
-
-                                if ret.is_err() {
-                                    let detail = crate::error::format_hresult_message(ret);
-                                    let message = v8::String::new(scope, &detail).unwrap();
-                                    let error = v8::Exception::error(scope, message);
-                                    scope.throw_exception(error);
-                                    return;
-                                }
-
-                                // If there are out-parameters, return an array containing the
-                                // primary return (if present) followed by the out-values.
-                                if !outs.is_empty() {
-                                    let mut arr_len = outs.len();
-                                    if !method.is_void() {
-                                        arr_len += 1;
-                                    }
-                                    let arr = v8::Array::new(scope, arr_len as i32);
-                                    let mut idx = 0u32;
-
-                                    if !method.is_void() {
-                                        let return_sig = method.return_type().to_string();
-                                        let mut return_value_opt: Option<Local<v8::Value>> = None;
-                                        if return_sig.contains('.') {
-                                            if let Some(declaration) =
-                                                MetadataReader::find_by_name(return_sig.as_str())
-                                            {
-                                                if matches!(
-                                                    declaration.read().kind(),
-                                                    DeclarationKind::Struct
-                                                ) {
-                                                    let obj = crate::create_struct_object_from_raw(
-                                                        declaration,
-                                                        result,
-                                                        scope,
-                                                    )
-                                                    .into();
-                                                    return_value_opt = Some(obj);
-                                                } else if !result.is_null() {
-                                                    let instance =
-                                                        unsafe { IUnknown::from_raw(result) };
-                                                    let retv: Local<v8::Value> =
-                                                        create_ns_ctor_instance_object(
-                                                            return_sig.as_str(),
-                                                            None,
-                                                            dec.parent.clone(),
-                                                            declaration,
-                                                            Some(instance),
-                                                            scope,
-                                                        )
-                                                        .into();
-                                                    return_value_opt = Some(retv);
-                                                } else {
-                                                    return_value_opt = Some(v8::null(scope).into());
-                                                }
-                                            }
-                                        }
-                                        if return_value_opt.is_none() {
-                                            if let Ok(return_type) =
-                                                NativeType::try_from(return_sig.as_str())
-                                            {
-                                                let v = unsafe {
-                                                    read_value_from_ptr(
-                                                        result as *const c_void,
-                                                        scope,
-                                                        return_type,
-                                                    )
-                                                };
-                                                return_value_opt = Some(v);
-                                            }
-                                        }
-                                        if let Some(rv) = return_value_opt {
-                                            arr.set_index(scope, idx, rv);
-                                            idx += 1;
-                                        }
-                                    }
-
-                                    for outv in outs.into_iter() {
-                                        arr.set_index(scope, idx, outv);
-                                        idx += 1;
-                                    }
-                                    retval.set(arr.into());
-                                    return;
-                                }
-
-                                if method.is_void() {
-                                    retval.set_undefined();
-                                    return;
-                                }
-
-                                let return_sig = method.return_type().to_string();
-                                if return_sig.contains('.') {
-                                    if let Some(declaration) =
-                                        MetadataReader::find_by_name(return_sig.as_str())
-                                    {
-                                        let ret: Local<v8::Value> = if matches!(
-                                            declaration.read().kind(),
-                                            DeclarationKind::Struct
-                                        ) {
-                                            create_struct_object_from_raw(
-                                                declaration,
-                                                result,
-                                                scope,
-                                            )
-                                            .into()
-                                        } else if result.is_null() {
-                                            v8::null(scope).into()
-                                        } else {
-                                            let instance = unsafe { IUnknown::from_raw(result) };
-                                            create_ns_ctor_instance_object(
-                                                return_sig.as_str(),
-                                                None,
-                                                dec.parent.clone(),
-                                                declaration,
-                                                Some(instance),
-                                                scope,
-                                            )
-                                            .into()
-                                        };
-                                        retval.set(ret);
-                                        return;
-                                    }
-                                }
-
-                                if let Ok(return_type) = NativeType::try_from(return_sig.as_str()) {
-                                    unsafe {
-                                        set_ret_val(result, scope, retval, return_type);
-                                    }
-                                }
-                            },
-                        )
-                        .data(ext.into())
-                        .build(scope)
-                        .unwrap();
-
-                        let func: Local<v8::Value> = builder.into();
-                        if let Some(store) = crate::ns_proxy::SideStore::of(scope, holder) {
-                            store.set(scope, key.into(), func);
-                        }
-                        rv.set(func);
-                        return v8::Intercepted::kYes;
-                    }
-
-                    if find_event_methods(clazz, &name).is_some() {
+                    if crate::class_helpers::find_interface_event_methods(&*lock, &name).is_some() {
                         let handler =
                             crate::ns_proxy::read_winrt_event(scope, dec.instance.as_ref(), &name);
                         rv.set(handler);
                         return v8::Intercepted::kYes;
                     }
-
                     v8::Intercepted::kNo
                 },
             )
@@ -4374,49 +4156,9 @@ fn create_ns_ctor_instance_object<'a>(
                         return v8::Intercepted::kNo;
                     }
 
-                    let Some(clazz) = lock.as_any().downcast_ref::<ClassDeclaration>() else {
-                        if let Some((add_method, remove_method)) =
-                            crate::class_helpers::find_interface_event_methods(&*lock, &name)
-                        {
-                            let instance = dec.instance.clone();
-                            drop(lock);
-                            return crate::ns_proxy::wire_winrt_event(
-                                scope,
-                                &name,
-                                instance,
-                                &add_method,
-                                &remove_method,
-                                val,
-                            );
-                        }
-                        return v8::Intercepted::kNo;
-                    };
-
-                    if let Some(property) = find_class_property(clazz, &name) {
-                        if property.setter().is_none() {
-                            return v8::Intercepted::kNo;
-                        }
-
-                        let Some(mut property_call) = crate::ns_proxy::receiver_property_call(scope, args.this_object(), dec, &property, true) else {
-                            return v8::Intercepted::kNo;
-                        };
-                        let (ret, _, _outs) = property_call.call_with_values(scope, &[val]);
-                        if ret.is_err() {
-                            let detail = format!(
-                                "Property set '{}' failed: {} (0x{:08X})",
-                                name,
-                                ret.message(),
-                                ret.0 as u32
-                            );
-                            let message = v8::String::new(scope, &detail).unwrap();
-                            let error = v8::Exception::error(scope, message);
-                            scope.throw_exception(error);
-                        }
-                        return v8::Intercepted::kYes;
-                    }
-
-                    // Try WinRT events: `instance.EventName = new DelegateType({ Invoke: fn })`.
-                    if let Some((add_method, remove_method)) = find_event_methods(clazz, &name) {
+                    if let Some((add_method, remove_method)) =
+                        crate::class_helpers::find_interface_event_methods(&*lock, &name)
+                    {
                         let instance = dec.instance.clone();
                         drop(lock);
                         return crate::ns_proxy::wire_winrt_event(
@@ -4428,21 +4170,18 @@ fn create_ns_ctor_instance_object<'a>(
                             val,
                         );
                     }
-
                     v8::Intercepted::kNo
                 },
             )
-            // Class wrappers are non-masking: V8 resolves members that exist on the wrapper or
-            // its prototype chain (the shared per-class methods and property accessors installed
-            // below) through its own inline caches and only calls the interceptor for names
-            // found nowhere, such as events and the CLR fallback.
-            // Plain and closed-generic interface wrappers are non-masking too: their prototype
+            // Plain and closed-generic interface wrappers are non-masking: their prototype
             // members are built through the same interface-aware calls as the interceptor (see
             // install_interface_prototype_members), including delegate-typed property setters
             // such as IAsyncOperation.Completed. Open-generic wrappers keep a masking handler.
             .flags(interceptor_flags)
-            .data(ext.into()),
-    );
+            .data(ext.into());
+    if !matches!(kind, DeclarationKind::Class) {
+        object_tmpl.set_named_property_handler(named_handler);
+    }
 
     tmpl.set_class_name(class_name);
 
@@ -4478,12 +4217,29 @@ fn create_ns_ctor_instance_object<'a>(
                 // new_instance; prototype members are shared.
                 proto.set(to_string.into(), to_string_func.into());
 
-                for method in class_methods.iter() {
-                    let method_name = if method.overload_name().is_empty() {
-                        method.name().to_string()
-                    } else {
-                        method.overload_name().to_string()
-                    };
+                // Each method under its `[Overload]` name (else its name), then the public names
+                // that only overloads carry (`StorageFile.CopyAsync` is `CopyOverload*`), bound as
+                // name lookups resolve them.
+                let mut class_methods: Vec<(String, MethodDeclaration)> = class_methods
+                    .into_iter()
+                    .map(|m| {
+                        let name = if m.overload_name().is_empty() { m.name() } else { m.overload_name() };
+                        (name.to_string(), m)
+                    })
+                    .collect();
+                let mut public_names: Vec<(String, MethodDeclaration)> = with_class_members(clazz, |members| {
+                    members
+                        .methods
+                        .iter()
+                        .filter(|(name, _)| !class_methods.iter().any(|(n, _)| n == *name))
+                        .map(|(name, m)| (name.clone(), m.clone()))
+                        .collect()
+                });
+                public_names.sort_by(|a, b| a.0.cmp(&b.0));
+                class_methods.extend(public_names);
+
+                for (method_name, method) in class_methods.iter() {
+                    let method_name = method_name.clone();
 
                     // The prototype binds one overload per public name; record the arity
                     // siblings once here so the shared callback can switch on argc.
@@ -4644,7 +4400,12 @@ fn create_ns_ctor_instance_object<'a>(
                         },
                     );
 
-                    let getter_declaration = declaration.clone();
+                    // Optimized reads and writes of a simple type skip the generic marshalling.
+                    let getter_fast = crate::winrt_fast::plan(property.getter(), !is_static)
+                        .map(crate::winrt_fast::FastSet::single);
+                    let getter_overloads = getter_fast.as_ref().map(crate::winrt_fast::overloads);
+                    let mut getter_declaration = declaration.clone();
+                    getter_declaration.fast = getter_fast.map(std::rc::Rc::new);
 
                     let getter_declaration = Box::into_raw(Box::new(getter_declaration));
 
@@ -4668,6 +4429,7 @@ fn create_ns_ctor_instance_object<'a>(
                             };
 
                             let Some(mut method) = crate::ns_proxy::receiver_property_call(scope, args.this_object(), dec, method, false) else {
+                                crate::ns_proxy::reject_property_receiver(scope, args.this_object());
                                 return;
                             };
 
@@ -4717,48 +4479,57 @@ fn create_ns_ctor_instance_object<'a>(
                             retval.set(v);
                         },
                     )
-                    .data(getter_declaration_ext.into())
-                    .build(scope);
+                    .data(getter_declaration_ext.into());
+                    let getter = match getter_overloads {
+                        Some(overloads) => getter.build_fast(scope, overloads),
+                        None => getter.build(scope),
+                    };
 
                     let mut setter: Option<Local<FunctionTemplate>> = None;
 
-                    if property.setter().is_some() {
-                        let setter_declaration = declaration;
+                    if let Some(setter_method) = property.setter() {
+                        let setter_fast = crate::winrt_fast::plan(setter_method, !is_static)
+                            .map(crate::winrt_fast::FastSet::single);
+                        let setter_overloads = setter_fast.as_ref().map(crate::winrt_fast::overloads);
+                        let mut setter_declaration = declaration;
+                        setter_declaration.fast = setter_fast.map(std::rc::Rc::new);
 
                         let setter_declaration = Box::into_raw(Box::new(setter_declaration));
 
                         let setter_declaration_ext =
                             v8::External::new(scope, setter_declaration as _);
 
-                        setter = Some(
-                            FunctionTemplate::builder(
-                                |scope: &mut v8::PinScope<'_, '_>,
-                                 args: v8::FunctionCallbackArguments,
-                                 _retval: v8::ReturnValue| {
-                                    let dec = unsafe { args.data().cast::<v8::External>() };
-                                    let dec = dec.value() as *mut DeclarationFFI;
-                                    let dec = unsafe { &*dec };
-                                    let lock = dec.read();
-                                    let Some(prop) =
-                                        lock.as_any().downcast_ref::<PropertyDeclaration>()
-                                    else {
-                                        return;
-                                    };
-                                    let Some(mut method) = crate::ns_proxy::receiver_property_call(scope, args.this_object(), dec, prop, true) else {
-                                        return;
-                                    };
-                                    let (ret, _, _outs) = method.call(scope, &args);
-                                    if ret.is_err() {
-                                        let detail = crate::error::format_hresult_message(ret);
-                                        let msg = v8::String::new(scope, &detail).unwrap();
-                                        let err = v8::Exception::error(scope, msg);
-                                        scope.throw_exception(err);
-                                    }
-                                },
-                            )
-                            .data(setter_declaration_ext.into())
-                            .build(scope),
-                        );
+                        let setter_builder = FunctionTemplate::builder(
+                            |scope: &mut v8::PinScope<'_, '_>,
+                             args: v8::FunctionCallbackArguments,
+                             _retval: v8::ReturnValue| {
+                                let dec = unsafe { args.data().cast::<v8::External>() };
+                                let dec = dec.value() as *mut DeclarationFFI;
+                                let dec = unsafe { &*dec };
+                                let lock = dec.read();
+                                let Some(prop) =
+                                    lock.as_any().downcast_ref::<PropertyDeclaration>()
+                                else {
+                                    return;
+                                };
+                                let Some(mut method) = crate::ns_proxy::receiver_property_call(scope, args.this_object(), dec, prop, true) else {
+                                    crate::ns_proxy::reject_property_receiver(scope, args.this_object());
+                                    return;
+                                };
+                                let (ret, _, _outs) = method.call(scope, &args);
+                                if ret.is_err() {
+                                    let detail = crate::error::format_hresult_message(ret);
+                                    let msg = v8::String::new(scope, &detail).unwrap();
+                                    let err = v8::Exception::error(scope, msg);
+                                    scope.throw_exception(err);
+                                }
+                            },
+                        )
+                        .data(setter_declaration_ext.into());
+                        setter = Some(match setter_overloads {
+                            Some(overloads) => setter_builder.build_fast(scope, overloads),
+                            None => setter_builder.build(scope),
+                        });
                     }
 
                     if property.is_static() {
@@ -4780,6 +4551,51 @@ fn create_ns_ctor_instance_object<'a>(
                             v8::PropertyAttribute::NONE,
                         );
                     }
+                }
+
+                // Events: reading one gives its assigned handler (or null), assigning subscribes,
+                // replacing the previous handler.
+                for (event_name, add_method, remove_method) in class_events(clazz) {
+                    if add_method.is_static() || !seen_member_names.insert(format!("{event_name}:instance")) {
+                        continue;
+                    }
+                    let Some(name) = v8::String::new(scope, &event_name) else { continue };
+                    // Leaked like the member declarations above: the class template is cached.
+                    let event = Box::into_raw(Box::new(EventAccessor { name: event_name, add_method, remove_method }));
+                    let event = v8::External::new(scope, event as _);
+                    let getter = FunctionTemplate::builder(
+                        |scope: &mut v8::PinScope<'_, '_>,
+                         args: v8::FunctionCallbackArguments,
+                         mut rv: v8::ReturnValue| {
+                            let event = unsafe { &*(args.data().cast::<v8::External>().value() as *const EventAccessor) };
+                            let instance = crate::ns_proxy::this_declaration_ffi(scope, args.this())
+                                .and_then(|dec| unsafe { &*dec }.instance.clone());
+                            let handler = crate::ns_proxy::read_winrt_event(scope, instance.as_ref(), &event.name);
+                            rv.set(handler);
+                        },
+                    )
+                    .data(event.into())
+                    .build(scope);
+                    let setter = FunctionTemplate::builder(
+                        |scope: &mut v8::PinScope<'_, '_>,
+                         args: v8::FunctionCallbackArguments,
+                         _rv: v8::ReturnValue| {
+                            let event = unsafe { &*(args.data().cast::<v8::External>().value() as *const EventAccessor) };
+                            let instance = crate::ns_proxy::this_declaration_ffi(scope, args.this())
+                                .and_then(|dec| unsafe { &*dec }.instance.clone());
+                            crate::ns_proxy::wire_winrt_event(
+                                scope,
+                                &event.name,
+                                instance,
+                                &event.add_method,
+                                &event.remove_method,
+                                args.get(0),
+                            );
+                        },
+                    )
+                    .data(event.into())
+                    .build(scope);
+                    proto.set_accessor_property(name.into(), Some(getter), Some(setter), v8::PropertyAttribute::NONE);
                 }
             }
             DeclarationKind::Interface
