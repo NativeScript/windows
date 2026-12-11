@@ -3101,3 +3101,18 @@ fn delegate_arguments_must_be_delegates() {
         "#,
     );
 }
+
+#[test]
+fn collected_agile_objects_are_released_without_a_pump() {
+    let mut runtime = Box::new(Runtime::new("."));
+    runtime.register_delegate_isolate_ptr();
+    runtime.run_script(
+        r#"
+        for (let i = 0; i < 1000; i++) Windows.Data.Json.JsonValue.CreateNullValue();
+        gc();
+        Windows.Data.Json.JsonValue.CreateNullValue();
+    "#,
+        "agile_release.js",
+    );
+    assert_eq!(crate::wrapper_cache::collected_len(), 0);
+}
