@@ -2858,7 +2858,7 @@ fn esm_load_and_evaluate(
     let module = esm_load_and_instantiate(scope, spec, referrer, resolved, source)?;
     v8::tc_scope!(tc, scope);
     let local = v8::Local::new(tc, &module);
-    match local.evaluate(tc) {
+    match evaluate_module(tc, local) {
         Some(result) => Ok((module, v8::Global::new(tc, result))),
         None => {
             let exc = tc
@@ -2867,6 +2867,127 @@ fn esm_load_and_evaluate(
             Err(v8::Global::new(tc, exc))
         }
     }
+}
+
+#[cfg(feature = "classic")]
+struct DeferredImport {
+    resolver: v8::Global<v8::PromiseResolver>,
+    spec: String,
+    referrer: Option<String>,
+    resolved: String,
+}
+
+#[cfg(feature = "classic")]
+thread_local! {
+    /// Module evaluations the runtime started that haven't returned yet.
+    static ESM_EVALUATIONS: Cell<usize> = const { Cell::new(0) };
+    /// `import()`s made while one ran, loaded and evaluated once the outermost returns.
+    static DEFERRED_IMPORTS: RefCell<Vec<DeferredImport>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `module.evaluate`, then the `import()`s deferred while it ran (see `dynamic_import`).
+#[cfg(feature = "classic")]
+fn evaluate_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<v8::Module>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    ESM_EVALUATIONS.with(|n| n.set(n.get() + 1));
+    let result = module.evaluate(scope);
+    let outermost = ESM_EVALUATIONS.with(|n| {
+        n.set(n.get() - 1);
+        n.get() == 0
+    });
+    if outermost {
+        loop {
+            let deferred = DEFERRED_IMPORTS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+            if deferred.is_empty() {
+                break;
+            }
+            for import in deferred {
+                let resolver = v8::Local::new(scope, &import.resolver);
+                settle_dynamic_import(scope, resolver, &import.spec, import.referrer.as_deref(), &import.resolved);
+            }
+        }
+    }
+    result
+}
+
+/// The host's `import()`. While a module evaluates (a bundle calling `import()` at its top
+/// level), the import waits for that evaluation to return: a graph importing the still
+/// evaluating module back would otherwise start a second evaluation through it, which V8
+/// aborts on ("Module in unexpected status Evaluating").
+#[cfg(feature = "classic")]
+fn dynamic_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _host_defined_options: v8::Local<v8::Data>,
+    resource_name: v8::Local<v8::Value>,
+    specifier: v8::Local<v8::String>,
+    _import_attributes: v8::Local<v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let spec = specifier.to_rust_string_lossy(scope);
+    let referrer = value_to_string(scope, resource_name);
+    let resolved = resolve_esm_path(&spec, referrer.as_deref());
+    if ESM_EVALUATIONS.with(|n| n.get()) > 0 {
+        let resolver = v8::Global::new(scope, resolver);
+        DEFERRED_IMPORTS.with(|d| {
+            d.borrow_mut().push(DeferredImport { resolver, spec, referrer, resolved })
+        });
+    } else {
+        settle_dynamic_import(scope, resolver, &spec, referrer.as_deref(), &resolved);
+    }
+    Some(resolver.get_promise(scope))
+}
+
+/// Load, link and evaluate an `import()`ed graph, then settle its promise with the module
+/// namespace: after the graph's own evaluation promise (TLA) settles, and with the real
+/// exception on failure.
+#[cfg(feature = "classic")]
+fn settle_dynamic_import(
+    scope: &mut v8::PinScope<'_, '_>,
+    resolver: v8::Local<v8::PromiseResolver>,
+    spec: &str,
+    referrer: Option<&str>,
+    resolved: &str,
+) -> Option<()> {
+    // Volatile URLs (configureLoader) are re-fetched on every import.
+    if crate::esm_http::is_http(resolved) && crate::esm_http::is_volatile(resolved) {
+        evict_module_key(resolved);
+    }
+    match esm_load_and_evaluate(scope, spec, referrer, resolved, None) {
+        Err(exc) => {
+            let exc = v8::Local::new(scope, &exc);
+            resolver.reject(scope, exc);
+        }
+        Ok((module, result)) => {
+            let module = v8::Local::new(scope, &module);
+            let result = v8::Local::new(scope, &result);
+            let ns = module.get_module_namespace();
+            match v8::Local::<v8::Promise>::try_from(result) {
+                Ok(p) if p.state() == v8::PromiseState::Rejected => {
+                    let exc = p.result(scope);
+                    resolver.reject(scope, exc);
+                }
+                Ok(p) if p.state() == v8::PromiseState::Pending => {
+                    let to_ns = v8::Function::builder(
+                        |_scope: &mut v8::PinScope<'_, '_>,
+                         args: v8::FunctionCallbackArguments,
+                         mut rv: v8::ReturnValue| {
+                            rv.set(args.data());
+                        },
+                    )
+                    .data(ns)
+                    .build(scope)?;
+                    let chained = p.then(scope, to_ns)?;
+                    resolver.resolve(scope, chained.into());
+                }
+                _ => {
+                    resolver.resolve(scope, ns);
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 /// `__nsEsmRequire(path, allowAsync)` for `require()` of an ES module: the namespace when the graph
@@ -2905,7 +3026,7 @@ pub(crate) fn handle_esm_require(
         rv.set(module.get_module_namespace());
         return;
     }
-    let Some(result) = module.evaluate(scope) else {
+    let Some(result) = evaluate_module(scope, module) else {
         return;
     };
     match v8::Local::<v8::Promise>::try_from(result) {
@@ -8823,62 +8944,8 @@ impl Runtime {
         // that drain to a DispatcherQueue work item outside the walk.
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
 
-        // Dynamic `import()`: load + link + evaluate the requested graph, then settle the returned
-        // promise with the module namespace. After the graph's own evaluation promise (TLA) settles,
-        // and with the real exception on failure.
         isolate.set_host_initialize_import_meta_object_callback(esm_import_meta);
-        isolate.set_host_import_module_dynamically_callback(
-            |scope: &mut v8::PinScope<'_, '_>,
-             _host_defined_options: v8::Local<v8::Data>,
-             resource_name: v8::Local<v8::Value>,
-             specifier: v8::Local<v8::String>,
-             _import_attributes: v8::Local<v8::FixedArray>|
-             -> Option<v8::Local<v8::Promise>> {
-                let resolver = v8::PromiseResolver::new(scope)?;
-                let spec = specifier.to_rust_string_lossy(scope);
-                let referrer_path = value_to_string(scope, resource_name);
-                let resolved = resolve_esm_path(&spec, referrer_path.as_deref());
-                // Volatile URLs (configureLoader) are re-fetched on every import.
-                if crate::esm_http::is_http(&resolved) && crate::esm_http::is_volatile(&resolved) {
-                    evict_module_key(&resolved);
-                }
-
-                match esm_load_and_evaluate(scope, &spec, referrer_path.as_deref(), &resolved, None) {
-                    Err(exc) => {
-                        let exc = v8::Local::new(scope, &exc);
-                        resolver.reject(scope, exc);
-                    }
-                    Ok((module, result)) => {
-                        let module = v8::Local::new(scope, &module);
-                        let result = v8::Local::new(scope, &result);
-                        let ns = module.get_module_namespace();
-                        match v8::Local::<v8::Promise>::try_from(result) {
-                            Ok(p) if p.state() == v8::PromiseState::Rejected => {
-                                let exc = p.result(scope);
-                                resolver.reject(scope, exc);
-                            }
-                            Ok(p) if p.state() == v8::PromiseState::Pending => {
-                                let to_ns = v8::Function::builder(
-                                    |_scope: &mut v8::PinScope<'_, '_>,
-                                     args: v8::FunctionCallbackArguments,
-                                     mut rv: v8::ReturnValue| {
-                                        rv.set(args.data());
-                                    },
-                                )
-                                .data(ns)
-                                .build(scope)?;
-                                let chained = p.then(scope, to_ns)?;
-                                resolver.resolve(scope, chained.into());
-                            }
-                            _ => {
-                                resolver.resolve(scope, ns);
-                            }
-                        }
-                    }
-                }
-                Some(resolver.get_promise(scope))
-            },
-        );
+        isolate.set_host_import_module_dynamically_callback(dynamic_import);
 
         let global_context;
         {
@@ -9033,7 +9100,7 @@ impl Runtime {
             return;
         }
 
-        let Some(result) = module.evaluate(tc) else {
+        let Some(result) = evaluate_module(tc, module) else {
             check_exception!(tc);
             return;
         };
