@@ -382,6 +382,12 @@ impl MethodCall {
     pub(crate) fn init_failed(&self) -> bool {
         self.init_error.is_some()
     }
+
+    /// The declaring interface and vtable slot index the call resolved: these depend only on
+    /// the method, so a caller can keep them and read the slot from any receiver's interface.
+    pub(crate) fn slot(&self) -> Option<(GUID, usize)> {
+        self.init_error.is_none().then(|| (self.si.iid, self.si.index))
+    }
 }
 
 impl PreparedCall {

@@ -2788,6 +2788,39 @@ fn interface_arguments_must_implement_the_interface() {
 }
 
 #[test]
+fn fast_instance_calls_dispatch_on_each_receiver() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const JV = Windows.Data.Json.JsonValue;
+            const numbers = [1, 2.5, -3];
+            const values = numbers.map((n) => JV.CreateNumberValue(n));
+            const obj = new Windows.Data.Json.JsonObject();
+            obj.SetNamedValue('k', values[0]);
+            const get = (v) => v.GetNumber();
+            const has = (o, k) => o.HasKey(k);
+            // enough calls for the optimized code to take the fast API path
+            for (let i = 0; i < 50000; i++) {
+                const n = get(values[i % 3]);
+                if (n !== numbers[i % 3]) return `GetNumber gave ${n} for ${numbers[i % 3]}`;
+                if (has(obj, i % 2 ? 'k' : 'nope') !== (i % 2 === 1)) return `HasKey wrong at ${i}`;
+            }
+            const getNumber = values[0].GetNumber;
+            const callOn = (r) => getNumber.call(r);
+            for (let i = 0; i < 50000; i++) callOn(values[i % 3]);
+            try {
+                callOn(new Windows.Foundation.Uri('https://example.com/'));
+                return 'GetNumber ran on a Uri';
+            } catch (_) {}
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
 fn struct_buffers_must_cover_the_struct() {
     run_js_assert(
         "struct_buffers_must_cover_the_struct",
