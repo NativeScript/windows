@@ -318,8 +318,50 @@ thread_local! {
     // Bound method (metadata scope, token) → every overload sharing its public name. See
     // `register_overload_siblings`. `None` records a method with no siblings, so the class scan
     // runs once per method either way.
-    static OVERLOAD_SIBLINGS: std::cell::RefCell<ahash::AHashMap<(usize, i32), Option<std::rc::Rc<[MethodDeclaration]>>>> =
+    static OVERLOAD_SIBLINGS: std::cell::RefCell<ahash::AHashMap<(usize, i32), Option<std::rc::Rc<Siblings>>>> =
         std::cell::RefCell::new(ahash::AHashMap::new());
+}
+
+/// A bound method's overloads, the bound one first, with their arities worked out once.
+pub(crate) struct Siblings {
+    methods: Vec<MethodDeclaration>,
+    /// Per method: its parameter count, and its in-parameter count (a call may leave trailing
+    /// out parameters out).
+    arities: Vec<(usize, usize)>,
+}
+
+impl Siblings {
+    fn arity_matches(&self, i: usize, argc: usize) -> bool {
+        let (all, inputs) = self.arities[i];
+        argc == all || argc == inputs
+    }
+
+    pub(crate) fn methods(&self) -> &[MethodDeclaration] {
+        &self.methods
+    }
+
+    /// How many of the overloads a call with `argc` arguments could mean: past one, the call
+    /// picks by argument type.
+    pub(crate) fn matching(&self, argc: usize) -> usize {
+        (0..self.methods.len()).filter(|&i| self.arity_matches(i, argc)).count()
+    }
+}
+
+/// The overloads registered for `bound` (see `register_overload_siblings`), if it has any.
+#[cfg(feature = "classic")]
+pub(crate) fn overload_siblings(bound: &MethodDeclaration) -> Option<std::rc::Rc<Siblings>> {
+    OVERLOAD_SIBLINGS.with(|m| m.borrow().get(&method_identity(bound)).cloned().flatten())
+}
+
+/// The overload a call resolved to, borrowed from its `Siblings` rather than cloned per call.
+pub(crate) struct Overload(std::rc::Rc<Siblings>, usize);
+
+impl std::ops::Deref for Overload {
+    type Target = MethodDeclaration;
+
+    fn deref(&self) -> &MethodDeclaration {
+        &self.0.methods[self.1]
+    }
 }
 
 #[cfg(feature = "classic")]
@@ -361,11 +403,13 @@ pub(crate) fn register_overload_siblings(
             }
         }
     }
-    let entry = if siblings.len() > 1 {
-        Some(siblings.into_iter().cloned().collect::<Vec<_>>().into())
-    } else {
-        None
-    };
+    let entry = (siblings.len() > 1).then(|| {
+        let arities = siblings
+            .iter()
+            .map(|m| (m.number_of_parameters(), m.parameters().iter().filter(|p| is_input_param(p)).count()))
+            .collect();
+        std::rc::Rc::new(Siblings { methods: siblings.into_iter().cloned().collect(), arities })
+    });
     OVERLOAD_SIBLINGS.with(|m| m.borrow_mut().insert(key, entry));
 }
 
@@ -388,30 +432,19 @@ pub(crate) fn overload_for_call(
     bound: &MethodDeclaration,
     scope: &mut v8::PinScope<'_, '_>,
     args: &v8::FunctionCallbackArguments,
-) -> Option<MethodDeclaration> {
+) -> Option<Overload> {
     let argc = args.length() as usize;
-    let siblings = OVERLOAD_SIBLINGS.with(|m| m.borrow().get(&method_identity(bound)).cloned().flatten())?;
-    if siblings.iter().filter(|c| arity_matches(c, argc)).count() < 2 {
-        return overload_for_argc(bound, argc);
+    let siblings = overload_siblings(bound)?;
+    if siblings.matching(argc) < 2 {
+        // by count: `bound` (first) when its parameter count fits, else the sibling whose does
+        if siblings.arities[0].0 == argc {
+            return None;
+        }
+        let i = siblings.arities.iter().position(|&(all, _)| all == argc)?;
+        return Some(Overload(siblings, i));
     }
-    let chosen = &siblings[pick_static_overload(&siblings, scope, args)];
-    (method_identity(chosen) != method_identity(bound)).then(|| chosen.clone())
-}
-
-/// The overload of `bound` matching `argc`, when `bound` itself doesn't (see
-/// `register_overload_siblings`). `None` means call `bound` as-is.
-#[cfg(feature = "classic")]
-#[inline]
-fn overload_for_argc(bound: &MethodDeclaration, argc: usize) -> Option<MethodDeclaration> {
-    if bound.number_of_parameters() == argc {
-        return None;
-    }
-    OVERLOAD_SIBLINGS.with(|m| {
-        m.borrow()
-            .get(&method_identity(bound))
-            .and_then(|s| s.as_ref())
-            .and_then(|s| s.iter().find(|c| c.number_of_parameters() == argc).cloned())
-    })
+    let i = pick_static_overload(&siblings.methods, scope, args);
+    (method_identity(&siblings.methods[i]) != method_identity(bound)).then(|| Overload(siblings, i))
 }
 
 /// Whether `p` is an in parameter. Out parameters keep their argument position, but a call may

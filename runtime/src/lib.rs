@@ -1434,9 +1434,9 @@ pub(crate) struct DeclarationFFI {
     pub(crate) prepared_method: std::cell::OnceCell<crate::method_call::PreparedCall>,
     #[cfg(feature = "classic")]
     pub(crate) prepared_property: std::cell::OnceCell<crate::property_call::PreparedProperty>,
-    /// Method callbacks with a simple signature: the V8 fast API overload's plan.
+    /// Method callbacks with a simple signature: the V8 fast API overloads, one per arity.
     #[cfg(feature = "classic")]
-    pub(crate) fast: Option<std::rc::Rc<crate::winrt_fast::FastMethod>>,
+    pub(crate) fast: Option<std::rc::Rc<crate::winrt_fast::FastSet>>,
 }
 
 unsafe impl Sync for DeclarationFFI {}
@@ -4100,7 +4100,7 @@ fn create_ns_ctor_instance_object<'a>(
                                     return;
                                 };
                                 let alt = crate::class_helpers::overload_for_call(method, scope, &args);
-                                let method = alt.as_ref().unwrap_or(method);
+                                let method = alt.as_deref().unwrap_or(method);
                                 let Some(mut method) = crate::ns_proxy::receiver_method_call(scope, args.this_object(), dec, method, method.is_sealed()) else {
                                     return;
                                 };
@@ -4511,7 +4511,7 @@ fn create_ns_ctor_instance_object<'a>(
                         },
                     );
                     // Optimized callers of a simple signature skip the generic marshalling.
-                    let fast = crate::winrt_fast::plan(method, !is_static);
+                    let fast = crate::winrt_fast::plan_overloads(method, !is_static);
                     let overloads = fast.as_ref().map(crate::winrt_fast::overloads);
                     declaration.fast = fast.map(std::rc::Rc::new);
 
@@ -4542,7 +4542,7 @@ fn create_ns_ctor_instance_object<'a>(
 
                         let _nam = method.name();
                         let alt = crate::class_helpers::overload_for_call(method, scope, &args);
-                        let method = alt.as_ref().unwrap_or(method);
+                        let method = alt.as_deref().unwrap_or(method);
                         let Some(mut method) = crate::ns_proxy::receiver_method_call(scope, args.this_object(), dec, method, method.is_sealed()) else {
                             return;
                         };
@@ -5645,7 +5645,7 @@ fn create_ns_ctor_instance_object<'a>(
                                 };
 
                                 let alt = crate::class_helpers::overload_for_call(method, scope, &args);
-                                let method = alt.as_ref().unwrap_or(method);
+                                let method = alt.as_deref().unwrap_or(method);
                                 let Some(mut method) = crate::ns_proxy::receiver_method_call(scope, args.this_object(), dec, method, method.is_sealed()) else {
                                     return;
                                 };
@@ -7007,7 +7007,7 @@ fn create_ns_ctor_object<'a>(
                                     return;
                                 };
                                 let alt = crate::class_helpers::overload_for_call(method, scope, &args);
-                                let method = alt.as_ref().unwrap_or(method);
+                                let method = alt.as_deref().unwrap_or(method);
                                 let Some(mut method) = crate::ns_proxy::receiver_method_call(scope, args.this_object(), dec, method, method.is_sealed()) else {
                                     return;
                                 };
@@ -7245,7 +7245,7 @@ fn create_ns_ctor_object<'a>(
                     let lock = unsafe { &**dec }.read();
                     lock.as_any()
                         .downcast_ref::<MethodDeclaration>()
-                        .and_then(|method| crate::winrt_fast::plan(method, false))
+                        .and_then(|method| crate::winrt_fast::plan(method, false).map(crate::winrt_fast::FastSet::single))
                 };
                 let overloads = fast.as_ref().map(crate::winrt_fast::overloads);
                 unsafe { (**dec).fast = fast.map(std::rc::Rc::new) };
@@ -7831,7 +7831,7 @@ fn handle_named_property_getter(
                                 };
 
                                 let alt = crate::class_helpers::overload_for_call(method, scope, &args);
-                                let method = alt.as_ref().unwrap_or(method);
+                                let method = alt.as_deref().unwrap_or(method);
                                 let Some(mut method) = crate::ns_proxy::receiver_method_call(scope, args.this_object(), dec, method, method.is_sealed()) else {
                                     return;
                                 };

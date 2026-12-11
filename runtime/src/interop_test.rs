@@ -2821,6 +2821,33 @@ fn fast_instance_calls_dispatch_on_each_receiver() {
 }
 
 #[test]
+fn fast_calls_pick_the_overload_by_argument_count() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const obj = Windows.Data.Json.JsonObject.Parse('{"k":1.5,"b":true}');
+            // GetNamedNumber(name) and GetNamedNumber(name, defaultValue), and the same pair
+            // for GetNamedBoolean; hot enough for the optimized code to take the fast API path
+            for (let i = 0; i < 50000; i++) {
+                if (obj.GetNamedNumber('k') !== 1.5) return `GetNamedNumber(k) at ${i}`;
+                if (obj.GetNamedNumber('k', 7) !== 1.5) return `GetNamedNumber(k, 7) at ${i}`;
+                if (obj.GetNamedNumber('nope', i) !== i) return `GetNamedNumber(nope, ${i})`;
+                if (obj.GetNamedBoolean('b') !== true) return `GetNamedBoolean(b) at ${i}`;
+                if (obj.GetNamedBoolean('nope', i % 2 === 0) !== (i % 2 === 0)) return `GetNamedBoolean(nope) at ${i}`;
+            }
+            try {
+                obj.GetNamedNumber('nope');
+                return 'GetNamedNumber(nope) without a default returned';
+            } catch (_) {}
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
 fn struct_buffers_must_cover_the_struct() {
     run_js_assert(
         "struct_buffers_must_cover_the_struct",
