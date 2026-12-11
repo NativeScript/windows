@@ -3636,9 +3636,8 @@ fn create_ns_ctor_instance_object<'a>(
     }
 
     // Member callbacks resolve the COM instance from internal field 0, so a
-    // template built for one instance serves all. The "L|" prefix keeps this
-    // builder's templates separate from ns_proxy's: the interceptor sets differ.
-    let template_key = crate::ns_proxy::TemplateKey::new(0, &declaration, parent.as_ref());
+    // template built for one instance serves all.
+    let template_key = crate::ns_proxy::TemplateKey::new(&declaration, parent.as_ref());
     let template_cache = crate::ns_proxy::template_cache(scope);
     if let Some(tmpl) = template_cache.and_then(|c| c.get(scope, template_key)) {
         return crate::ns_proxy::finish_instance_object(

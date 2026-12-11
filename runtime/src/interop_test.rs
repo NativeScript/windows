@@ -2937,6 +2937,35 @@ fn console_has_debug_and_group_methods() {
 }
 
 #[test]
+fn out_param_objects_are_regular_wrappers() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const JO = Windows.Data.Json.JsonObject;
+            const [ok, obj] = JO.TryParse('{"k":1.5}');
+            if (ok !== true) return `TryParse gave ${ok}`;
+            if (!(obj instanceof JO)) return 'out-param object is not a JsonObject';
+            const parsed = JO.Parse('{"k":1.5}');
+            // the same members, on the prototype, as an object returned the usual way
+            for (const name of ['GetNamedNumber', 'Size', 'Stringify']) {
+                if ((name in Object.getPrototypeOf(obj)) !== (name in Object.getPrototypeOf(parsed))) return `prototype ${name}`;
+            }
+            for (let i = 0; i < 50000; i++) {
+                if (obj.GetNamedNumber('k') !== 1.5) return `GetNamedNumber at ${i}`;
+                if (obj.Size !== 1) return `Size at ${i}`;
+            }
+            if (obj.GetNamedValue('k').GetNumber() !== 1.5) return 'GetNamedValue(k).GetNumber()';
+            obj.expando = 2;
+            if (obj.expando !== 2) return 'expando';
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
 fn struct_buffers_must_cover_the_struct() {
     run_js_assert(
         "struct_buffers_must_cover_the_struct",

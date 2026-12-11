@@ -181,6 +181,7 @@ pub(crate) fn collect_class_properties(
 /// implemented interfaces, and base-class chain — returning as soon as one
 /// matches. Used on every property write, so it skips the `Vec` allocation
 /// and full hierarchy walk that `collect_class_properties` does.
+#[cfg_attr(not(feature = "napi_engine"), allow(dead_code))]
 pub(crate) fn find_class_property(
     class_declaration: &ClassDeclaration,
     name: &str,
@@ -218,6 +219,7 @@ pub(crate) fn find_class_property(
 /// Look up a method by name. Matches the overload name when present, falling
 /// back to the plain name. Walks the class hierarchy and returns the first
 /// match. Same hot-path benefit as `find_class_property`.
+#[cfg_attr(not(feature = "napi_engine"), allow(dead_code))]
 pub(crate) fn find_class_method(
     class_declaration: &ClassDeclaration,
     name: &str,
@@ -791,6 +793,7 @@ fn extend_properties_with_declaring(
 /// Walk the class hierarchy to find which WinRT class actually declares a given
 /// static property. Returns the full class name (e.g. "Windows.UI.Xaml.UIElement").
 #[cfg(feature = "classic")]
+#[cfg_attr(not(feature = "napi_engine"), allow(dead_code))]
 pub(crate) fn find_static_property_declaring_class(
     class_declaration: &ClassDeclaration,
     name: &str,
@@ -813,6 +816,7 @@ pub(crate) fn find_static_property_declaring_class(
     None
 }
 
+#[cfg_attr(not(feature = "napi_engine"), allow(dead_code))]
 pub(crate) fn find_event_methods(
     class_declaration: &ClassDeclaration,
     name: &str,
