@@ -483,7 +483,7 @@ pub(crate) fn format_args(env: &Env, ctx: &CallContext, start: usize, output: &m
     }
 }
 
-/// Install log/info/warn/error/dir/trace/table onto `console` (timers/assert are installed by
+/// Install log/info/debug/group*/warn/error/dir/trace/table onto `console` (timers/assert are installed by
 /// `install_console_timers`).
 pub fn install_console_formatters(env: &Env, console: &mut JsObject) -> napi::Result<()> {
     let log = env.create_function_from_closure("log", |ctx: CallContext| {
@@ -504,6 +504,34 @@ pub fn install_console_formatters(env: &Env, console: &mut JsObject) -> napi::Re
         Ok(())
     })?;
     console.set_named_property("info", info)?;
+    let debug = env.create_function_from_closure("debug", |ctx: CallContext| {
+        let env = &ctx.env;
+        let mut value = String::from("[DEBUG] ");
+        format_args(env, &ctx, 0, &mut value);
+        value.push('\n');
+        write_console(&value);
+        Ok(())
+    })?;
+    console.set_named_property("debug", debug)?;
+    // group/groupCollapsed print the label like `log`, then indent what follows until groupEnd.
+    for name in ["group", "groupCollapsed"] {
+        let group = env.create_function_from_closure(name, |ctx: CallContext| {
+            if ctx.length > 0 {
+                let mut value = String::from("[INFO] ");
+                format_args(&ctx.env, &ctx, 0, &mut value);
+                value.push('\n');
+                write_console(&value);
+            }
+            crate::globals::console::group_start();
+            Ok(())
+        })?;
+        console.set_named_property(name, group)?;
+    }
+    let group_end = env.create_function_from_closure("groupEnd", |_ctx: CallContext| {
+        crate::globals::console::group_end();
+        Ok(())
+    })?;
+    console.set_named_property("groupEnd", group_end)?;
 
     let warn = env.create_function_from_closure("warn", |ctx: CallContext| {
         let env = &ctx.env;

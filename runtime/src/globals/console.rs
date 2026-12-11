@@ -41,6 +41,10 @@ pub fn init_console(
 
     bind!("log", handle_console_log);
     bind!("info", handle_console_log); // alias — same output, different semantics
+    bind!("debug", handle_console_debug);
+    bind!("group", handle_console_group);
+    bind!("groupCollapsed", handle_console_group);
+    bind!("groupEnd", handle_console_group_end);
     bind!("dir", handle_console_dir);
     bind!("warn", handle_console_warn);
     bind!("error", handle_console_error);
@@ -431,7 +435,49 @@ fn console_handle() -> Option<HANDLE> {
     raw.map(|p| HANDLE(p as *mut _))
 }
 
+thread_local! {
+    /// `console.group` nesting on this JS thread; each level indents output by two spaces.
+    static GROUP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `console.group`/`groupCollapsed`: the label (if any) is printed by the caller first.
+pub(crate) fn group_start() {
+    GROUP_DEPTH.with(|d| d.set(d.get() + 1));
+}
+
+pub(crate) fn group_end() {
+    GROUP_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+}
+
+/// `value` indented for the current group depth: after its `[LEVEL] ` tag and at the start of
+/// every following line.
+fn indent_for_groups(value: &str) -> std::borrow::Cow<'_, str> {
+    let depth = GROUP_DEPTH.with(|d| d.get());
+    if depth == 0 {
+        return value.into();
+    }
+    let pad = "  ".repeat(depth);
+    let (tag, body) = match value.find("] ") {
+        Some(i) if value.starts_with('[') && value[1..i].bytes().all(|b| b.is_ascii_uppercase()) => {
+            value.split_at(i + 2)
+        }
+        _ => ("", value),
+    };
+    let mut out = String::with_capacity(value.len() + pad.len() * 4);
+    out.push_str(tag);
+    let mut lines = body.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        // the trailing newline ends the entry; it starts no line of its own
+        if !(line.is_empty() || (lines.peek().is_none() && line == "\n")) {
+            out.push_str(&pad);
+        }
+        out.push_str(line);
+    }
+    out.into()
+}
+
 pub(crate) fn write_console(value: &str) {
+    let value = &*indent_for_groups(value);
     if let Some(handle) = console_handle() {
         let wide: Vec<u16> = value.encode_utf16().collect();
         let _ = unsafe { Console::WriteConsoleW(handle, &wide, None, None) };
@@ -512,6 +558,41 @@ pub(crate) fn handle_console_log(
     value.push_str(&format_args(scope, &args, 0));
     value.push('\n');
     write_console(&value);
+}
+
+#[cfg(feature = "classic")]
+fn handle_console_debug(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _retval: v8::ReturnValue,
+) {
+    let mut value = String::from("[DEBUG] ");
+    value.push_str(&format_args(scope, &args, 0));
+    value.push('\n');
+    write_console(&value);
+}
+
+/// `console.group(...label)` and `groupCollapsed`: prints the label like `log`, then indents
+/// what follows until `groupEnd`.
+#[cfg(feature = "classic")]
+fn handle_console_group(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    retval: v8::ReturnValue,
+) {
+    if args.length() > 0 {
+        handle_console_log(scope, args, retval);
+    }
+    group_start();
+}
+
+#[cfg(feature = "classic")]
+fn handle_console_group_end(
+    _scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments,
+    _retval: v8::ReturnValue,
+) {
+    group_end();
 }
 
 #[cfg(feature = "classic")]
@@ -1046,4 +1127,24 @@ fn short_js_value_description(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_indent_after_the_level_tag_and_on_every_line() {
+        assert_eq!(indent_for_groups("[INFO] a\n"), "[INFO] a\n");
+        group_start();
+        assert_eq!(indent_for_groups("[INFO] a\n"), "[INFO]   a\n");
+        group_start();
+        assert_eq!(indent_for_groups("[DEBUG] a\nb\n"), "[DEBUG]     a\n    b\n");
+        // `dir` output has no tag; an array's brackets aren't one
+        assert_eq!(indent_for_groups("[1, 2] x\n"), "    [1, 2] x\n");
+        group_end();
+        group_end();
+        group_end(); // an extra groupEnd stays at depth 0
+        assert_eq!(indent_for_groups("[WARN] a\n"), "[WARN] a\n");
+    }
 }
