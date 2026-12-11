@@ -6,6 +6,9 @@
   <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
   <RootNamespace>$(MSBuildProjectName)</RootNamespace>
   <AssemblyName>$(MSBuildProjectName)</AssemblyName>
+  <!-- A project named nativescript (an app in apps/nativescript) would build a managed
+       nativescript.dll, the runtime's file name (NETSDK1152). The CLI expects this name too. -->
+  <AssemblyName Condition="'$(MSBuildProjectName.ToLowerInvariant())' == 'nativescript'">$(MSBuildProjectName)App</AssemblyName>
     <UseWinUI>true</UseWinUI>
     <Platform Condition="'$(Platform)' == '' or '$(Platform)' == 'AnyCPU'">x64</Platform>
     <PlatformTarget Condition="'$(PlatformTarget)' == '' or '$(PlatformTarget)' == 'AnyCPU'">x64</PlatformTarget>
