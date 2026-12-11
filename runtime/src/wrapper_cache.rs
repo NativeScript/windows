@@ -75,6 +75,30 @@ pub(crate) fn release_collected() {
     }
 }
 
+/// Agile objects can't re-enter JS on Release, so they needn't wait for the next pump.
+fn release_collected_agile() {
+    use windows::core::Interface;
+    if crate::global_fns::is_com_teardown() {
+        return;
+    }
+    let Ok(mut slots) = COLLECTED.try_with(|collected| std::mem::take(&mut *collected.borrow_mut())) else {
+        return;
+    };
+    slots.retain(|slot| {
+        slot.ffi.instance.as_ref().is_some_and(|instance| {
+            instance.cast::<windows::Win32::System::Com::IAgileObject>().is_err()
+        })
+    });
+    if !slots.is_empty() {
+        COLLECTED.with(|collected| collected.borrow_mut().append(&mut slots));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn collected_len() -> usize {
+    COLLECTED.with(|collected| collected.borrow().len())
+}
+
 /// Per-wrapper state, freed once V8 collects the wrapper (see [`release_collected`]).
 pub(crate) struct WrapperSlot {
     ffi: DeclarationFFI,
@@ -142,6 +166,9 @@ pub(crate) fn insert(
     ffi: DeclarationFFI,
     key: usize,
 ) -> *mut DeclarationFFI {
+    if COLLECTED.with(|collected| !collected.borrow().is_empty()) {
+        release_collected_agile();
+    }
     let slot = Box::into_raw(Box::new(WrapperSlot {
         ffi,
         handle: std::cell::Cell::new(std::ptr::null()),
