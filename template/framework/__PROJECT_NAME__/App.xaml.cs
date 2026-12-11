@@ -38,6 +38,7 @@ namespace __PROJECT_NAME__
 
         public App()
         {
+            UseFullPriPathWhenUnpackaged();
 			this.InitializeComponent();
 			CurrentWindow ??= new Window();
 
@@ -46,6 +47,23 @@ namespace __PROJECT_NAME__
             CurrentWindow.Activated += OnWindowActivated;
             CurrentWindow.VisibilityChanged += OnWindowVisibilityChanged;
             this.UnhandledException += OnUnhandledException;
+        }
+
+        /// Unpackaged, XAML's default ResourceManager has Windows App SDK 1.6's MRM build the
+        /// resources.pri path one character short (microsoft/WindowsAppSDK#6883), which corrupts
+        /// the heap for some exe directory lengths. One opened from the full path skips that.
+        private void UseFullPriPathWhenUnpackaged()
+        {
+            try
+            {
+                _ = Package.Current;
+                return;
+            }
+            catch (InvalidOperationException) { }
+            var pri = System.IO.Path.Combine(AppContext.BaseDirectory, "resources.pri");
+            if (!System.IO.File.Exists(pri)) return;
+            this.ResourceManagerRequested += (_, args) =>
+                args.CustomResourceManager = new Microsoft.Windows.ApplicationModel.Resources.ResourceManager(pri);
         }
 
         protected override async void OnLaunched(LaunchActivatedEventArgs e)
