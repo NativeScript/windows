@@ -4,7 +4,7 @@
 //! The overload has no fallback, so a method qualifies only when every parameter is one of
 //! those, decided from metadata when the function template is built.
 
-use crate::method_call::{MethodCall, PointerPlan};
+use crate::method_call::{MethodCall, PointerPlan, PreparedCall};
 use crate::value::{ffi_parse_query_interface_arg, StringRef};
 use crate::win32_call::{call_registers, Kind, MAX_ARGS};
 use crate::DeclarationFFI;
@@ -12,7 +12,7 @@ use metadata::declarations::method_declaration::MethodDeclaration;
 use metadata::declarations::parameter_declaration::ParameterDeclaration;
 use metadata::signature::Signature;
 use smallvec::SmallVec;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -49,14 +49,47 @@ impl Ret {
     }
 }
 
-/// One method's fast path, kept in its `DeclarationFFI`.
+/// One method's fast path.
 pub(crate) struct FastMethod {
+    method: MethodDeclaration,
     /// Called on the receiver (`this`) rather than the class factory.
     instance: bool,
     params: SmallVec<[Param; 6]>,
     kinds: SmallVec<[Kind; MAX_ARGS]>,
     ret: Ret,
     slot: Cell<Option<(GUID, usize)>>,
+    /// Static methods: the call resolved on the class factory.
+    prepared: OnceCell<PreparedCall>,
+}
+
+/// The fast paths of a JS function, kept in its `DeclarationFFI`: one per argument count, since
+/// V8 picks the overload whose arity matches the call.
+pub(crate) struct FastSet(SmallVec<[FastMethod; 2]>);
+
+impl FastSet {
+    pub(crate) fn single(method: FastMethod) -> Self {
+        Self(smallvec::smallvec![method])
+    }
+
+    #[inline]
+    fn for_arity(&self, arity: usize) -> Option<&FastMethod> {
+        self.0.iter().find(|f| f.params.len() == arity)
+    }
+}
+
+/// Fast paths for `bound` and its same-name overloads. An argument count that more than one
+/// overload could mean is left to the slow path, which picks by argument type.
+pub(crate) fn plan_overloads(bound: &MethodDeclaration, instance: bool) -> Option<FastSet> {
+    let Some(siblings) = crate::class_helpers::overload_siblings(bound) else {
+        return plan(bound, instance).map(FastSet::single);
+    };
+    let set: SmallVec<[FastMethod; 2]> = siblings
+        .methods()
+        .iter()
+        .filter_map(|m| plan(m, instance))
+        .filter(|f| siblings.matching(f.params.len()) == 1)
+        .collect();
+    (!set.is_empty()).then_some(FastSet(set))
 }
 
 fn param_of(signature: &str, parameter: &ParameterDeclaration) -> Option<Param> {
@@ -116,7 +149,15 @@ pub(crate) fn plan(method: &MethodDeclaration, instance: bool) -> Option<FastMet
     if ret != Ret::Void {
         kinds.push(Kind::Pointer);
     }
-    Some(FastMethod { instance, params, kinds, ret, slot: Cell::new(None) })
+    Some(FastMethod {
+        method: method.clone(),
+        instance,
+        params,
+        kinds,
+        ret,
+        slot: Cell::new(None),
+        prepared: OnceCell::new(),
+    })
 }
 
 struct Info(&'static CFunctionInfo);
@@ -156,7 +197,7 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
     v8::callback_scope!(unsafe scope, opts);
     let ext = unsafe { v8::Local::<v8::External>::cast_unchecked(opts.data) };
     let dec = unsafe { &*(ext.value() as *const DeclarationFFI) };
-    let Some(fs) = dec.fast.as_deref() else { return 0 };
+    let Some(fs) = dec.fast.as_deref().and_then(|set| set.for_arity(raw.len())) else { return 0 };
     // The interface and vtable slot: the receiver's for an instance method (as the slow
     // callback resolves them), else the static call prepared on the class factory.
     let _call: Option<MethodCall>;
@@ -179,12 +220,10 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
             let vtable = unsafe { *(ptr as *const *const *mut c_void) };
             (ptr, unsafe { *vtable.add(index) })
         } else {
-            let lock = dec.read();
-            let Some(method) = lock.as_any().downcast_ref::<MethodDeclaration>() else { return 0 };
+            let method = &fs.method;
             let Some(call) = crate::ns_proxy::receiver_method_call(scope, this, dec, method, method.is_sealed()) else {
                 return 0;
             };
-            drop(lock);
             if call.init_failed() {
                 throw(scope, "The object does not implement this method's interface");
                 return 0;
@@ -196,11 +235,10 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
         }
     } else {
         _call = None;
-        let prepared = match dec.prepared_method.get() {
+        let prepared = match fs.prepared.get() {
             Some(p) => p,
             None => {
-                let lock = dec.read();
-                let Some(method) = lock.as_any().downcast_ref::<MethodDeclaration>() else { return 0 };
+                let method = &fs.method;
                 let factory = match crate::resolve_class_factory_from_parent(dec) {
                     Ok(f) => f,
                     Err(e) => {
@@ -212,9 +250,7 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
                     throw(scope, "Failed to prepare WinRT static method");
                     return 0;
                 };
-                drop(lock);
-                let _ = dec.prepared_method.set(prepared);
-                dec.prepared_method.get().unwrap()
+                fs.prepared.get_or_init(|| prepared)
             }
         };
         (prepared.raw_interface(), prepared.func())
@@ -293,18 +329,25 @@ trampolines! {
 struct Overloads(&'static [CFunction]);
 unsafe impl Send for Overloads {}
 
-/// The fast overload for a planned method; the template's data stays its `DeclarationFFI`.
-/// V8 keeps a pointer to a template's overloads, so they must be `'static`: one leaked slice
-/// per arity and return type, like `info`.
-pub(crate) fn overloads(fs: &FastMethod) -> &'static [CFunction] {
-    static OVERLOADS: OnceLock<Mutex<HashMap<(usize, u8), Overloads>>> = OnceLock::new();
-    let arity = fs.params.len();
-    let ret = fs.ret.ctype();
+/// The fast overloads of a planned function, one per arity; the template's data stays its
+/// `DeclarationFFI`. V8 keeps a pointer to a template's overloads, so they must be `'static`: one
+/// leaked slice per combination of arities and return types, like `info`.
+pub(crate) fn overloads(set: &FastSet) -> &'static [CFunction] {
+    static OVERLOADS: OnceLock<Mutex<HashMap<SmallVec<[(usize, u8); 2]>, Overloads>>> = OnceLock::new();
+    let key: SmallVec<[(usize, u8); 2]> = set.0.iter().map(|f| (f.params.len(), f.ret.ctype() as u8)).collect();
     let mut all = OVERLOADS.get_or_init(Default::default).lock().unwrap();
-    all.entry((arity, ret as u8))
+    all.entry(key)
         .or_insert_with(|| {
-            let address = if matches!(ret, CType::Float64) { FLOAT[arity] } else { INT[arity] };
-            Overloads(Box::leak(Box::new([CFunction::new(address, info(arity, ret))])))
+            let functions: Vec<CFunction> = set
+                .0
+                .iter()
+                .map(|f| {
+                    let (arity, ret) = (f.params.len(), f.ret.ctype());
+                    let address = if matches!(ret, CType::Float64) { FLOAT[arity] } else { INT[arity] };
+                    CFunction::new(address, info(arity, ret))
+                })
+                .collect();
+            Overloads(Box::leak(functions.into_boxed_slice()))
         })
         .0
 }
