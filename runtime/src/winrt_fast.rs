@@ -12,6 +12,7 @@ use metadata::declarations::method_declaration::MethodDeclaration;
 use metadata::declarations::parameter_declaration::ParameterDeclaration;
 use metadata::signature::Signature;
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -55,6 +56,7 @@ pub(crate) struct FastMethod {
     params: SmallVec<[Param; 6]>,
     kinds: SmallVec<[Kind; MAX_ARGS]>,
     ret: Ret,
+    slot: Cell<Option<(GUID, usize)>>,
 }
 
 fn param_of(signature: &str, parameter: &ParameterDeclaration) -> Option<Param> {
@@ -114,7 +116,7 @@ pub(crate) fn plan(method: &MethodDeclaration, instance: bool) -> Option<FastMet
     if ret != Ret::Void {
         kinds.push(Kind::Pointer);
     }
-    Some(FastMethod { instance, params, kinds, ret })
+    Some(FastMethod { instance, params, kinds, ret, slot: Cell::new(None) })
 }
 
 struct Info(&'static CFunctionInfo);
@@ -159,24 +161,39 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
     // callback resolves them), else the static call prepared on the class factory.
     let _call: Option<MethodCall>;
     let (interface, func) = if fs.instance {
-        let lock = dec.read();
-        let Some(method) = lock.as_any().downcast_ref::<MethodDeclaration>() else { return 0 };
         let recv = unsafe { local_from_raw(recv) };
         let Ok(this) = v8::Local::<v8::Object>::try_from(recv) else {
             throw(scope, "Illegal invocation");
             return 0;
         };
-        let Some(call) = crate::ns_proxy::receiver_method_call(scope, this, dec, method, method.is_sealed()) else {
-            return 0;
-        };
-        drop(lock);
-        if call.init_failed() {
-            throw(scope, "The object does not implement this method's interface");
-            return 0;
+        // A wrapper receiver once the slot is known: the interface pointer is borrowed from
+        // the wrapper's QI cache (alive while `this` is), the function read from its vtable.
+        let wrapper = fs.slot.get().and_then(|slot| Some((crate::ns_proxy::this_wrapper(scope, this)?, slot)));
+        if let Some((ffi, (iid, index))) = wrapper {
+            _call = None;
+            let Some(instance) = ffi.instance.as_ref() else { return 0 };
+            let Some(ptr) = ffi.qi.interface(instance, &iid) else {
+                throw(scope, "The object does not implement this method's interface");
+                return 0;
+            };
+            let vtable = unsafe { *(ptr as *const *const *mut c_void) };
+            (ptr, unsafe { *vtable.add(index) })
+        } else {
+            let lock = dec.read();
+            let Some(method) = lock.as_any().downcast_ref::<MethodDeclaration>() else { return 0 };
+            let Some(call) = crate::ns_proxy::receiver_method_call(scope, this, dec, method, method.is_sealed()) else {
+                return 0;
+            };
+            drop(lock);
+            if call.init_failed() {
+                throw(scope, "The object does not implement this method's interface");
+                return 0;
+            }
+            fs.slot.set(call.slot());
+            let target = (call.raw_interface(), call.vtable_func());
+            _call = Some(call);
+            target
         }
-        let target = (call.raw_interface(), call.vtable_func());
-        _call = Some(call);
-        target
     } else {
         _call = None;
         let prepared = match dec.prepared_method.get() {
@@ -204,7 +221,7 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
     };
     let mut words = [0u64; MAX_ARGS];
     words[0] = interface as u64;
-    let mut refs: SmallVec<[StringRef; 2]> = SmallVec::with_capacity(fs.params.len());
+    let mut refs: SmallVec<[StringRef; 2]> = SmallVec::new();
     let mut guards: SmallVec<[windows::core::IUnknown; 2]> = SmallVec::new();
     for (i, p) in fs.params.iter().enumerate() {
         let v = unsafe { local_from_raw(raw[i]) };
@@ -233,7 +250,7 @@ unsafe fn invoke(recv: u64, opts: *mut FastApiCallbackOptions, raw: &[u64]) -> u
     if fs.ret != Ret::Void {
         words[arity - 1] = &mut out as *mut u64 as u64;
     }
-    let hr = unsafe { call_registers(func as usize, &fs.kinds, &words[..arity], false) } as i32;
+    let hr = unsafe { call_registers(func as usize, &fs.kinds, &words, false) } as i32;
     drop(guards);
     if hr < 0 {
         throw(scope, &crate::error::format_hresult_message(windows::core::HRESULT(hr)));

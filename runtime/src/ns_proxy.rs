@@ -263,7 +263,7 @@ pub(crate) fn this_declaration_ffi(
 /// wrapper that carries a COM instance. The pointee lives at least as long as
 /// the wrapper, so it outlives the callback that received `this`.
 #[inline]
-fn this_wrapper<'a>(
+pub(crate) fn this_wrapper<'a>(
     scope: &mut v8::PinScope<'_, '_>,
     this: v8::Local<v8::Object>,
 ) -> Option<&'a DeclarationFFI> {
