@@ -2917,6 +2917,26 @@ fn class_events_are_prototype_accessors() {
 }
 
 #[test]
+fn console_has_debug_and_group_methods() {
+    run_js_assert(
+        "console_has_debug_and_group_methods",
+        r#"
+            for (const name of ['debug', 'group', 'groupCollapsed', 'groupEnd']) {
+                if (typeof console[name] !== 'function') throw new Error(`console.${name} is ${typeof console[name]}`);
+            }
+            // what libraries like `debug` do at load
+            const debug = console.debug.bind(console);
+            console.group('outer');
+            console.groupCollapsed();
+            debug('nested', { a: 1 });
+            console.groupEnd();
+            console.groupEnd();
+            console.groupEnd();
+        "#,
+    );
+}
+
+#[test]
 fn struct_buffers_must_cover_the_struct() {
     run_js_assert(
         "struct_buffers_must_cover_the_struct",
