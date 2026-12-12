@@ -911,3 +911,25 @@ mod tests {
         assert_eq!(arg_fits(ParamKind::String, ArgKind::Nullish), Some(false));
     }
 }
+
+/// `__nsNativeKind(fullName)`: `"type"` for a type JS may reach by that name, `"namespace"` for a
+/// namespace, `None` otherwise. `ns:native` namespaces export only the types they declare.
+pub(crate) fn native_kind(full_name: &str) -> Option<&'static str> {
+    use metadata::declarations::declaration::DeclarationKind;
+    let declaration = MetadataReader::find_by_name(full_name)?;
+    if !MetadataReader::visible_to_js(&declaration) {
+        return None;
+    }
+    let kind = declaration.read().kind();
+    match kind {
+        DeclarationKind::Namespace => Some("namespace"),
+        DeclarationKind::Class
+        | DeclarationKind::Interface
+        | DeclarationKind::GenericInterface
+        | DeclarationKind::Enum
+        | DeclarationKind::Struct
+        | DeclarationKind::Delegate
+        | DeclarationKind::GenericDelegate => Some("type"),
+        _ => None,
+    }
+}

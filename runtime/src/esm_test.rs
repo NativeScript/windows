@@ -378,6 +378,64 @@ fn builtins_import_statically_with_named_and_default_exports() {
 }
 
 #[test]
+fn ns_native_namespaces_are_lazy_views_of_winrt_types() {
+    let mut runtime = Runtime::new(".");
+    let got = eval(
+        &mut runtime,
+        r#"(function () {
+            var native = require('ns:native');
+            var F = native.namespace('ns:native/windows/Windows.Foundation');
+            var err = function (f) { try { f(); return 'no-throw'; } catch (e) { return e.name; } };
+            return [
+                F === require('ns:native/windows/Windows.Foundation'),
+                F.Uri === Windows.Foundation.Uri,
+                native.resolve('ns:native/windows/Windows.Foundation/Uri') === Windows.Foundation.Uri,
+                F.TimeSpan === Windows.Foundation.TimeSpan,
+                String(F.Collections), 'Collections' in F, 'Uri' in F, 'Nope' in F,
+                String(native.tryResolve('ns:native/windows/Windows.Foundation/Nope')),
+                Object.keys(F).length, Object.getPrototypeOf(F) === Object.prototype,
+                err(function () { 'use strict'; F.Uri = 1; }),
+                err(function () { 'use strict'; delete F.Uri; }),
+                (function () { 'use strict'; return delete F.Nope; })(),
+                err(function () { 'use strict'; delete F.TimeSpan; }),
+                err(function () { Object.freeze(F); }),
+                String(native.namespace('ns:native/android/android.view').View),
+                err(function () { native.namespace('ns:native/windows'); }),
+                err(function () { native.namespace('ns:native/windows/Windows.Foundation/Uri'); }),
+                err(function () { require('ns:native/windows/Windows.Foundation/Uri'); }),
+                err(function () { native.resolve('ns:native/windows/Windows.Foundation/Nope'); })
+            ].join(',');
+        })()"#,
+    );
+    assert_eq!(
+        got,
+        "true,true,true,true,undefined,false,true,false,undefined,0,true,TypeError,TypeError,true,TypeError,TypeError,undefined,TypeError,TypeError,Error,Error"
+    );
+}
+
+#[test]
+fn ns_native_and_ns_interop_import_statically() {
+    let dir = app_dir(
+        "ns-native-static",
+        &[(
+            "bundle.mjs",
+            "import Foundation from 'ns:native/windows/Windows.Foundation';\n\
+             import { namespace, tryResolve } from 'ns:native';\n\
+             import interop, { NativeClass, initializer } from 'ns:interop';\n\
+             globalThis.__nsNative = [Foundation === namespace('ns:native/windows/Windows.Foundation'),\n\
+               Foundation.Uri === tryResolve('ns:native/windows/Windows.Foundation/Uri'),\n\
+               NativeClass === globalThis.NativeClass, typeof initializer.args, typeof initializer.native,\n\
+               Object.isFrozen(interop), Object.isFrozen(initializer)].join(',');",
+        )],
+    );
+    let mut runtime = Runtime::new(".");
+    let _ = crate::get_last_js_error();
+    run_entry(&mut runtime, &dir, "bundle.mjs");
+    assert_eq!(crate::get_last_js_error(), None);
+    assert_eq!(eval(&mut runtime, "globalThis.__nsNative"), "true,true,true,symbol,symbol,true,true");
+}
+
+#[test]
 fn create_require_argument_contract() {
     let dir = app_dir("create-require", &[("lib/dep.js", "module.exports = 'dep';")]);
     let base = js_path(&dir);

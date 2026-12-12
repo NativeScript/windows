@@ -17,6 +17,7 @@ const specs = [
 	"./tests/csharp-interop.js",
 	"./tests/extend-dotnet.js",
 	"./tests/extend-winrt.js",
+	"./tests/native-class.js",
 	"./tests/threading.js",
 	"./tests/boxing.js",
 	"./tests/layout-mutation.js",

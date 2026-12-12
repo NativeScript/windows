@@ -2241,6 +2241,8 @@ const BUILTIN_EXPORTS: &[(&str, &[&str])] = &[
         ],
     ),
     ("ns:runtime", &["setConfig", "getConfig"]),
+    ("ns:interop", &["NativeClass", "initializer"]),
+    ("ns:native", &["namespace", "resolve", "tryResolve"]),
     ("ns:util", &["inspect", "format", "TextEncoder", "TextDecoder"]),
     ("node:module", &["createRequire"]),
     ("node:url", &["fileURLToPath", "pathToFileURL"]),
@@ -2251,8 +2253,12 @@ const BUILTIN_EXPORTS: &[(&str, &[&str])] = &[
 /// through `__nsRequireBuiltin`, so the ESM and CommonJS views share one object, and an
 /// unavailable builtin throws the same error either way.
 fn builtin_module_source(key: &str) -> Option<String> {
-    let (_, names) = BUILTIN_EXPORTS.iter().find(|(k, _)| *k == key)?;
     let spec = serde_json::to_string(key).ok()?;
+    // A native namespace has only a default export; bundlers lower named imports to member reads.
+    if key.starts_with("ns:native/") {
+        return Some(format!("export default globalThis.__nsRequireBuiltin({spec});\n"));
+    }
+    let (_, names) = BUILTIN_EXPORTS.iter().find(|(k, _)| *k == key)?;
     let mut source = format!("const m = globalThis.__nsRequireBuiltin({spec});\nexport default m;\n");
     for name in names.iter() {
         source.push_str(&format!("export const {name} = m.{name};\n"));

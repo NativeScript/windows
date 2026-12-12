@@ -2707,6 +2707,17 @@ pub(crate) fn handle_runtime_get_config(
     }
 }
 
+pub(crate) fn handle_native_kind(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let full_name = args.get(0).to_rust_string_lossy(scope);
+    if let Some(s) = crate::class_helpers::native_kind(&full_name).and_then(|k| v8::String::new(scope, k)) {
+        rv.set(s.into());
+    }
+}
+
 /// `__nsDescribeNative(value)`: a short tag for native-backed objects (WinRT proxies, Externals),
 /// which `inspect` prints instead of walking into them.
 pub(crate) fn handle_describe_native(
@@ -4455,6 +4466,7 @@ pub(crate) fn init_async_helpers(
     register!("__nsRunLoopTurn", handle_run_loop_turn);
     register!("__nsRuntimeSetConfig", handle_runtime_set_config);
     register!("__nsRuntimeGetConfig", handle_runtime_get_config);
+    register!("__nsNativeKind", handle_native_kind);
     register!("__nsDescribeNative", handle_describe_native);
 
     // DevTools host hooks: allow JS to register domain dispatchers and
