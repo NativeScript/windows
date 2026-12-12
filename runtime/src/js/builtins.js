@@ -762,10 +762,12 @@
 
   // ns:interop (rfcs#56): the members this runtime supports. A member a platform lacks is absent.
 
-  var initializer = freeze({
-    args: Symbol('interop.initializer.args'),
-    native: Symbol('interop.initializer.native')
-  });
+  if (!g.__nsInitializer) {
+    Object.defineProperty(g, '__nsInitializer', {
+      value: freeze({ args: Symbol('interop.initializer.args'), native: Symbol('interop.initializer.native') })
+    });
+  }
+  var initializer = g.__nsInitializer;
 
   factories['ns:interop'] = function () {
     var exports = { initializer: initializer };

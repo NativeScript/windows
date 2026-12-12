@@ -637,6 +637,40 @@
     var _typeKindCache = Object.create(null);
     var _typeProtoCache = Object.create(null);
     var _subclassInfoCache = new WeakMap();
+
+    // NativeClass (rfcs#56): a class's decorator options, and its constructor's options object.
+    function _classOptions(ctor) {
+        var store = globalThis.__nsNativeClassOptions;
+        return (ctor && store && store.get(ctor)) || null;
+    }
+    function _warnNativeClass(message) {
+        if (globalThis.console && typeof console.warn === 'function') console.warn('NativeClass: ' + message);
+    }
+    // The constructor arguments of a subclass construction: an object literal is the class's options
+    // object, never a .NET argument, and lists them under `[initializer.args]`.
+    function _constructorArgs(args) {
+        var keys = globalThis.__nsInitializer;
+        var o = args && args.length === 1 ? args[0] : null;
+        if (!keys || !o || typeof o !== 'object' || typeof o.__handle === 'number') return args || [];
+        var proto = Object.getPrototypeOf(o);
+        if (proto !== Object.prototype && proto !== null) return args;
+        if (o[keys.native] !== undefined) throw new TypeError('[initializer.native] is set only by the runtime, for an instance native code created');
+        var list = o[keys.args];
+        if (list === undefined) return [];
+        if (!Array.isArray(list)) throw new TypeError('[initializer.args] must be an array of constructor arguments');
+        return list;
+    }
+    // The instance .NET code created whose JS class's constructor is running.
+    var _adopting = null;
+    var _nativeInitOptions = null;
+    function _nativeInit() {
+        if (!_nativeInitOptions) {
+            var init = {};
+            init[globalThis.__nsInitializer.native] = Object.freeze({ args: Object.freeze([]) });
+            _nativeInitOptions = Object.freeze(init);
+        }
+        return _nativeInitOptions;
+    }
     var _jsSelfByHandle = new Map();
 
     // Lifetime of JS subclass instances
@@ -869,7 +903,20 @@
             }
             if (Object.prototype.hasOwnProperty.call(p, 'interfaces')) addInterfaces(p.interfaces);
             var ctor = Object.prototype.hasOwnProperty.call(p, 'constructor') ? p.constructor : null;
-            if (ctor && Object.prototype.hasOwnProperty.call(ctor, 'interfaces')) addInterfaces(ctor.interfaces);
+            if (!ctor) continue;
+            var options = _classOptions(ctor);
+            var label = '"' + (ctor.name || '<anonymous>') + '"';
+            // ES5 constructors (a writable prototype) come from builds whose NativeClass downlevel strips the decorator
+            if (!(options && options.decorated) && !Object.getOwnPropertyDescriptor(ctor, 'prototype').writable)
+                _warnNativeClass('class ' + label + ' extends a native class but is not decorated with NativeClass. Every native subclass must be: add @NativeClass, imported from "ns:interop", to its declaration.');
+            var hasStatic = Object.prototype.hasOwnProperty.call(ctor, 'interfaces');
+            if (options && options.interfaces) {
+                if (hasStatic) _warnNativeClass('class ' + label + ' has a static interfaces, which is ignored because NativeClass({ windows: { interfaces } }) sets it. Remove it.');
+                addInterfaces(options.interfaces);
+            } else if (hasStatic) {
+                _warnNativeClass('class ' + label + ' declares a static interfaces, which is deprecated. Pass it as NativeClass({ windows: { interfaces } }) instead.');
+                addInterfaces(ctor.interfaces);
+            }
         }
         var info = { members: members, overrides: overrides, interfaces: interfaces };
         _subclassInfoCache.set(proto, info);
@@ -909,6 +956,12 @@
     }
 
     function _constructSubclass(path, args, proto) {
+        if (_adopting && _adopting.proto === proto) {
+            var adopted = _adopting.self;
+            _adopting = null;
+            return adopted;
+        }
+        args = _constructorArgs(args);
         if (typeof globalThis.__nsDotNetCreateJsSubclass !== 'function')
             throw new Error('Extending .NET types is not available in this runtime');
         var baseProto = _typePrototype(path);
@@ -921,15 +974,18 @@
         return _adopt(entry, self, raw);
     }
 
-    // The name of the JS class `proto` belongs to (its .NET type is named after it), or ''.
+    // The name of the JS class `proto` belongs to (its .NET type is named after it, or after its
+    // NativeClass `name`), or ''.
     function _className(proto) {
         var ctor = proto && Object.prototype.hasOwnProperty.call(proto, 'constructor') ? proto.constructor : null;
+        var options = _classOptions(ctor);
+        if (options && options.name) return options.name;
         return ctor && typeof ctor.name === 'string' ? ctor.name : '';
     }
 
     // The .NET type of a JS class extending a .NET type, named NSWinRTDynamicProxies.<ClassName>.
-    // .NET code can create it; each such instance gets a JS object whose `init()` runs (not its
-    // constructor).
+    // .NET code can create it: an ES class's constructor then runs with `[initializer.native]`, its
+    // `super(...)` returning that instance; then `init()`, when the class has one.
     function _typeOf(Cls) {
         var base = typeof Cls === 'function' ? Object.getPrototypeOf(Cls) : null;
         while (base && typeof base.__dotnetType__ !== 'string') base = Object.getPrototypeOf(base);
@@ -943,6 +999,14 @@
             _bridgeCall('AdoptJsInstance', [raw.__handle, _makeDispatcher(entry)]);
             _holdUntilHandedOut(raw.__handle, self);
             _adopt(entry, self, raw);
+            if (!Object.getOwnPropertyDescriptor(Cls, 'prototype').writable) {
+                _adopting = { proto: Cls.prototype, self: self };
+                try {
+                    Reflect.construct(Cls, [_nativeInit()]);
+                } finally {
+                    _adopting = null;
+                }
+            }
             if (typeof self.init === 'function') self.init();
         };
         return _wrap(_bridgeCall('RegisterJsClass', [path, info.interfaces, info.members, _className(Cls.prototype), factory]));
@@ -975,9 +1039,13 @@
         var Extended = class extends Base {
             constructor() {
                 super(...arguments);
-                if (typeof members.init === 'function') members.init.apply(this, arguments);
+                var keys = globalThis.__nsInitializer;
+                var native = keys && arguments.length === 1 && arguments[0] && arguments[0][keys.native] !== undefined;
+                if (typeof members.init === 'function') members.init.apply(this, native ? [] : arguments);
             }
         };
+        var extendOptions = globalThis.__nsNativeClassOptions;
+        if (extendOptions) extendOptions.set(Extended, { decorated: true, name: hasName ? nameOrMembers.split('.').pop() : undefined });
         var descriptors = Object.getOwnPropertyDescriptors(members);
         delete descriptors.init;
         if (descriptors.interfaces) {
@@ -1118,6 +1186,7 @@
         }
         if (typeof globalThis.__nsDotNetCreateJsSubclass !== 'function' || typeof globalThis.__nsWrapWinRTPointer !== 'function')
             return undefined;
+        args = _constructorArgs(args);
         var baseProto = base ? base.prototype : null;
         var info = _subclassInfo(proto, baseProto);
         var entry = { proto: proto, baseProto: baseProto, typeName: typeName, overrides: info.overrides, winrt: true, constructing: true };
@@ -1234,6 +1303,9 @@
             construct: function (_, args, newTarget) {
                 // `super(...)` from a JS subclass.
                 if (newTarget && newTarget !== proxy) return _constructSubclass(path, args, newTarget.prototype);
+                var keys = globalThis.__nsInitializer;
+                if (keys && args.length === 1 && args[0] && typeof args[0] === 'object' && Object.prototype.hasOwnProperty.call(args[0], keys.args))
+                    args = _constructorArgs(args);
                 if (args.length === 1 && args[0] && typeof args[0] === 'object' && typeof args[0].__handle !== 'number'
                     && _typeKind(path) === 'interface')
                     return _implementInterface(path, args[0]);

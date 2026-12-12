@@ -662,14 +662,62 @@ if (typeof globalThis.__native !== 'function') {
     globalThis.__native = function (obj) { return obj; };
 }
 
-// @NativeClass / @NativeClass(): marks a class that extends a native (WinRT/.NET) class.
-// Extending works without it; it exists so code written for iOS/Android, where the build
-// transforms decorated classes, runs unchanged.
+// The keys of a native class's constructor options (rfcs#56), shared with dotnet.js and builtins.js.
+function initializerKeys() {
+    if (!globalThis.__nsInitializer) {
+        Object.defineProperty(globalThis, '__nsInitializer', {
+            value: Object.freeze({ args: Symbol('interop.initializer.args'), native: Symbol('interop.initializer.native') }),
+        });
+    }
+    return globalThis.__nsInitializer;
+}
+initializerKeys();
+
+// What NativeClass says about a class: { decorated, name, interfaces }, read by dotnet.js.
+var nativeClassOptions = new WeakMap();
+Object.defineProperty(globalThis, '__nsNativeClassOptions', { value: nativeClassOptions });
+
+function extendsDotNetType(cls) {
+    for (var base = Object.getPrototypeOf(cls); base; base = Object.getPrototypeOf(base)) {
+        if (typeof base.__dotnetType__ === 'string') return true;
+    }
+    return false;
+}
+
+function applyNativeClass(target, context, opts) {
+    if (typeof target !== 'function') throw new TypeError('NativeClass decorates a class');
+    var id = opts.id, name = opts.name, windows = opts.windows;
+    if (id !== undefined && typeof id !== 'string') throw new TypeError('NativeClass: `id` must be a string');
+    if (name !== undefined && (typeof name !== 'string' || name === '')) throw new TypeError('NativeClass: `name` must be a non-empty string');
+    if (opts.interfaces !== undefined) throw new TypeError('NativeClass: interfaces are a Windows option; pass them as { windows: { interfaces } }');
+    if (windows != null && typeof windows !== 'object') throw new TypeError('NativeClass: `windows` must be an object of Windows options');
+    var list = windows == null ? undefined : windows.interfaces;
+    if (list != null && !Array.isArray(list)) throw new TypeError('NativeClass: `windows.interfaces` must be an array of interfaces');
+    var options = nativeClassOptions.get(target) || {};
+    options.decorated = true;
+    if (name !== undefined) options.name = name;
+    if (list != null) options.interfaces = list.slice();
+    nativeClassOptions.set(target, options);
+    if (opts.eager) {
+        // standard decorators run before static fields are defined: register once they are
+        var register = function () {
+            // a WinRT base has no type to register ahead of the first construction
+            if (extendsDotNetType(target)) NSWinRT.dotnet.typeOf(target);
+        };
+        if (context && typeof context.addInitializer === 'function') context.addInitializer(register);
+        else register();
+    }
+    return target;
+}
+
+// `@NativeClass`, `@NativeClass({ ... })` (standard or legacy decorators) and `NativeClass(class ...)`
 if (typeof globalThis.NativeClass !== 'function') {
     Object.defineProperty(globalThis, 'NativeClass', {
-        value: function NativeClass(target) {
-            if (typeof target === 'function') return target;
-            return function (cls) { return cls; };
+        value: function NativeClass(arg, context) {
+            if (typeof arg === 'function') return applyNativeClass(arg, context, {});
+            if (arg != null && typeof arg !== 'object') throw new TypeError('NativeClass takes a class or an options object');
+            var opts = arg || {};
+            return function (target, ctx) { return applyNativeClass(target, ctx, opts); };
         },
         writable: true,
         configurable: true,
