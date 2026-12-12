@@ -46,6 +46,12 @@ pub fn install_builtin_natives(env: &Env) -> napi::Result<()> {
     })?;
     global.set_named_property("__nsRuntimeGetConfig", get_config)?;
 
+    let native_kind = env.create_function_from_closure("__nsNativeKind", |ctx: CallContext| {
+        let full_name = arg_string(&ctx, 0)?.unwrap_or_default();
+        string_or_undefined(ctx.env, crate::class_helpers::native_kind(&full_name).map(str::to_string))
+    })?;
+    global.set_named_property("__nsNativeKind", native_kind)?;
+
     let describe = env.create_function_from_closure("__nsDescribeNative", |ctx: CallContext| {
         let value = ctx.get::<JsUnknown>(0)?;
         let name = match value.get_type()? {

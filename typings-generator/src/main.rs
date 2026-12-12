@@ -1807,6 +1807,52 @@ fn scan_dir_for_libs(dir: &PathBuf) -> Vec<PathBuf> {
 // Module renderer
 // ---------------------------------------------------------------------------
 
+/// Names a rendered declaration introduces: the generator writes each at column 0.
+fn rendered_names(item: &str) -> Vec<String> {
+    item.lines()
+        .filter_map(|line| {
+            let rest = ["class ", "interface ", "enum ", "var ", "type ", "function "]
+                .iter()
+                .find_map(|kw| line.strip_prefix(kw))?;
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(rest.len());
+            (end > 0).then(|| rest[..end].to_string())
+        })
+        .collect()
+}
+
+/// `ns:native/windows/<Namespace>` for each namespace: its types as named exports, aliasing the
+/// global declarations, and its entry in `ns:native`'s `NativeModules`.
+fn render_native_modules(modules: &BTreeMap<String, Vec<String>>) -> String {
+    let mut out = String::new();
+    let mut specifiers = Vec::new();
+    for (namespace, declarations) in modules {
+        if namespace.is_empty() || declarations.is_empty() {
+            continue;
+        }
+        let names: BTreeSet<String> = declarations.iter().flat_map(|d| rendered_names(d)).collect();
+        if names.is_empty() {
+            continue;
+        }
+        let specifier = format!("ns:native/windows/{namespace}");
+        out.push_str(&format!("declare module \"{specifier}\" {{\n"));
+        for name in &names {
+            out.push_str(&format!("  export import {name} = {namespace}.{name};\n"));
+        }
+        out.push_str("}\n\n");
+        specifiers.push(specifier);
+    }
+    if !specifiers.is_empty() {
+        out.push_str("declare module \"ns:native\" {\n  interface NativeModules {\n");
+        for specifier in &specifiers {
+            out.push_str(&format!("    \"{specifier}\": typeof import(\"{specifier}\");\n"));
+        }
+        out.push_str("  }\n}\n");
+    }
+    out
+}
+
 fn render_modules(modules: &BTreeMap<String, Vec<String>>) -> String {
     let mut out = String::new();
 
@@ -1837,6 +1883,7 @@ fn render_modules(modules: &BTreeMap<String, Vec<String>>) -> String {
         out.push_str("}\n\n");
     }
 
+    out.push_str(&render_native_modules(modules));
     out
 }
 

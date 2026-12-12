@@ -410,6 +410,9 @@
 
   function requireBuiltin(specifier) {
     if (specifier in modules) { return modules[specifier]; }
+    if (typeof specifier === 'string' && specifier.indexOf(NATIVE_PREFIX) === 0) {
+      return nativeNamespaceFor(specifier, ErrorCtor);
+    }
     if (!(specifier in factories)) { throw new ErrorCtor('No such built-in module: ' + specifier); }
     if (building[specifier]) { throw new ErrorCtor('Circular require of built-in module: ' + specifier); }
     building[specifier] = true;
@@ -755,6 +758,121 @@
 
   factories['ns:util'] = function () {
     return freeze({ inspect: inspect, format: format, TextEncoder: g.TextEncoder, TextDecoder: g.TextDecoder });
+  };
+
+  // ns:interop (rfcs#56): the members this runtime supports. A member a platform lacks is absent.
+
+  var initializer = freeze({
+    args: Symbol('interop.initializer.args'),
+    native: Symbol('interop.initializer.native')
+  });
+
+  factories['ns:interop'] = function () {
+    var exports = { initializer: initializer };
+    if (typeof g.NativeClass === 'function') { exports.NativeClass = g.NativeClass; }
+    return freeze(exports);
+  };
+
+  // ns:native (rfcs#58): WinRT namespaces as `ns:native/windows/<Namespace>`.
+
+  var NATIVE_PREFIX = 'ns:native/';
+  var NATIVE_PLATFORM = 'windows';
+  var namespaceObjects = Object.create(null);
+
+  function parseNativeSpecifier(specifier) {
+    if (typeof specifier !== 'string' || specifier.indexOf(NATIVE_PREFIX) !== 0) { return null; }
+    var parts = specifier.slice(NATIVE_PREFIX.length).split('/');
+    if (parts.length < 2 || parts.length > 3) { return null; }
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === '') { return null; }
+    }
+    return { platform: parts[0], namespace: parts[1], name: parts.length === 3 ? parts[2] : undefined };
+  }
+
+  // The value of a type the namespace declares, or undefined: child namespaces, names the
+  // metadata lacks or filters out, and other platforms' names are absent.
+  function readNativeMember(platform, ns, name) {
+    if (platform !== NATIVE_PLATFORM || typeof name !== 'string') { return undefined; }
+    if (typeof g.__nsNativeKind !== 'function' || g.__nsNativeKind(ns + '.' + name) !== 'type') { return undefined; }
+    try {
+      var value = g;
+      var segments = ns.split('.');
+      for (var i = 0; i < segments.length && value != null; i++) { value = value[segments[i]]; }
+      return value == null ? undefined : value[name];
+    } catch (ignored) {
+      return undefined;
+    }
+  }
+
+  function nativeNamespace(platform, ns) {
+    var key = platform + '/' + ns;
+    if (key in namespaceObjects) { return namespaceObjects[key]; }
+    var target = {};
+    var view = new Proxy(target, {
+      get: function (t, name) {
+        var bound = t[name];
+        if (bound !== undefined || name in ObjectProto) { return bound; }
+        var value = readNativeMember(platform, ns, name);
+        if (value !== undefined) {
+          Object.defineProperty(t, name, { value: value, writable: false, enumerable: false, configurable: false });
+        }
+        return value;
+      },
+      has: function (t, name) {
+        if (hasOwn(t, name) || name in ObjectProto) { return true; }
+        return readNativeMember(platform, ns, name) !== undefined;
+      },
+      getOwnPropertyDescriptor: function (t, name) {
+        if (!hasOwn(t, name)) {
+          var value = readNativeMember(platform, ns, name);
+          if (value === undefined) { return undefined; }
+          Object.defineProperty(t, name, { value: value, writable: false, enumerable: false, configurable: false });
+        }
+        return getOwnDescriptor(t, name);
+      },
+      set: function () { return false; },
+      defineProperty: function () { return false; },
+      deleteProperty: function (t, name) { return !(hasOwn(t, name) || readNativeMember(platform, ns, name) !== undefined); },
+      setPrototypeOf: function () { return false; },
+      preventExtensions: function () {
+        throw new TypeErrorCtor('A native namespace object cannot be made non-extensible: ' + NATIVE_PREFIX + key);
+      }
+    });
+    namespaceObjects[key] = view;
+    return view;
+  }
+
+  function invalidNativeSpecifier(specifier, Ctor) {
+    return new Ctor("Invalid native namespace specifier '" + specifier +
+      "': expected 'ns:native/<platform>/<namespace>' or 'ns:native/<platform>/<namespace>/<Name>'.");
+  }
+
+  function nativeNamespaceFor(specifier, Ctor) {
+    var parsed = parseNativeSpecifier(specifier);
+    if (!parsed || parsed.name !== undefined) { throw invalidNativeSpecifier(specifier, Ctor); }
+    return nativeNamespace(parsed.platform, parsed.namespace);
+  }
+
+  function resolveNativeSymbol(specifier) {
+    var parsed = parseNativeSpecifier(specifier);
+    if (!parsed || parsed.name === undefined) { throw invalidNativeSpecifier(specifier, TypeErrorCtor); }
+    return { parsed: parsed, value: readNativeMember(parsed.platform, parsed.namespace, parsed.name) };
+  }
+
+  factories['ns:native'] = function () {
+    return freeze({
+      namespace: function namespace(specifier) { return nativeNamespaceFor(specifier, TypeErrorCtor); },
+      resolve: function resolve(specifier) {
+        var r = resolveNativeSymbol(specifier);
+        if (r.value === undefined) {
+          throw new ErrorCtor(r.parsed.platform !== NATIVE_PLATFORM
+            ? "'" + specifier + "' names another platform's namespace; this runtime is '" + NATIVE_PLATFORM + "'."
+            : "'" + r.parsed.namespace + "' does not export '" + r.parsed.name + "' in this app's metadata.");
+        }
+        return r.value;
+      },
+      tryResolve: function tryResolve(specifier) { return resolveNativeSymbol(specifier).value; }
+    });
   };
 
   // ---------------------------------------------------------------------------------------------
