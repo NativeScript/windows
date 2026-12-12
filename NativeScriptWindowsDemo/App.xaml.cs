@@ -156,13 +156,15 @@ namespace NativeScriptWindowsDemo
 
         // Pump cadence from two sources, both via the guarded SchedulePump(): CompositionTarget.Rendering
         // (display refresh rate; smooth JS-driven animations) + a low-frequency DispatcherQueueTimer
-        // heartbeat (keeps timers/promises running when Rendering stops, e.g. minimised/occluded). The pump
+        // heartbeat (keeps timers/promises running when Rendering stops, e.g. minimised/occluded; quiet while
+        // frames arrive, so requestAnimationFrame callbacks stay on the vsync). The pump
         // runs OUTSIDE the render walk (TryEnqueue) so the JS it pumps can mutate the XAML tree without
         // tripping XAML's re-entrancy guard (which RoFailFasts with E_UNEXPECTED / 0xC000027B). _pumpQueued
         // keeps at most one pump in flight.
         private DispatcherQueue _dispatcherQueue;
         private DispatcherQueueTimer _pumpHeartbeat;
         private bool _pumpQueued;
+        private long _lastRenderFrame;
 
         private void StartPump()
         {
@@ -191,9 +193,20 @@ namespace NativeScriptWindowsDemo
         }
 
         // Inside XAML's render walk — only schedule; never pump or touch the tree here.
-        private void OnRenderFrame(object sender, object e) => SchedulePump();
+        private void OnRenderFrame(object sender, object e)
+        {
+            _lastRenderFrame = Environment.TickCount64;
+            SchedulePump();
+        }
 
-        private void OnPumpHeartbeat(DispatcherQueueTimer sender, object args) => SchedulePump();
+        private void OnPumpHeartbeat(DispatcherQueueTimer sender, object args)
+        {
+            if (Environment.TickCount64 - _lastRenderFrame < 100)
+            {
+                return;
+            }
+            SchedulePump();
+        }
 
         private void SchedulePump()
         {
