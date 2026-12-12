@@ -390,7 +390,7 @@ pub(crate) fn clear_pending_exception(env: &Env) {
 
 /// `new Function(...params, body)`. An engine run with eval disabled (as an embedder may) refuses the
 /// `Function` constructor but not `napi_run_script`, the embedder's own entry point, which then compiles it
-/// instead. The constructor comes first: not every engine shim provides `napi_run_script`.
+/// instead. The constructor comes first, so where eval is allowed nothing changes.
 pub(crate) fn compile_function(env: &Env, params: &[&str], body: &str) -> napi::Result<JsFunction> {
     thread_local! {
         static CONSTRUCTOR_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
