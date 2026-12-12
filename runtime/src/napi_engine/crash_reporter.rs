@@ -5,7 +5,7 @@
 //! fault. Symbolizes well only against a `debug = true` build (`npm run build:debug`); release
 //! builds strip symbols.
 //!
-//! The filter it replaces (a host's own crash reporter, say) still sees every exception, first.
+//! The filter it replaces (a host's own crash reporter, say) still sees each crash, first.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
@@ -28,7 +28,14 @@ const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 /// stack in a faulted process and could itself fault or hang. An exception it resumes is no crash,
 /// so it is not reported. With no previous filter, EXCEPTION_EXECUTE_HANDLER: the process ends
 /// without the system's error reporting.
+///
+/// A fault inside the previous filter or the report re-enters this filter, which then ends the
+/// process without calling the previous filter again: a previous filter that faults would
+/// otherwise recurse until the stack overflows.
 unsafe extern "system" fn handler(info: *const EXCEPTION_POINTERS) -> i32 {
+    if IN_HANDLER.swap(true, Ordering::SeqCst) {
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
     let verdict = match PREVIOUS.load(Ordering::SeqCst) {
         0 => EXCEPTION_EXECUTE_HANDLER,
         previous => {
@@ -37,7 +44,8 @@ unsafe extern "system" fn handler(info: *const EXCEPTION_POINTERS) -> i32 {
             previous(info)
         }
     };
-    if verdict == EXCEPTION_CONTINUE_EXECUTION || IN_HANDLER.swap(true, Ordering::SeqCst) {
+    if verdict == EXCEPTION_CONTINUE_EXECUTION {
+        IN_HANDLER.store(false, Ordering::SeqCst);
         return verdict;
     }
     let (code, addr, access, data_addr) = if !info.is_null() {
@@ -140,6 +148,10 @@ mod tests {
             PREVIOUS_VERDICT.store(EXCEPTION_CONTINUE_SEARCH, Ordering::SeqCst);
             assert_eq!(handler(std::ptr::null()), EXCEPTION_CONTINUE_SEARCH);
             assert!(IN_HANDLER.load(Ordering::SeqCst));
+            assert_eq!(PREVIOUS_CALLS.load(Ordering::SeqCst), 2);
+
+            // A fault while handling one: ends the process, the previous filter isn't re-run.
+            assert_eq!(handler(std::ptr::null()), EXCEPTION_EXECUTE_HANDLER);
             assert_eq!(PREVIOUS_CALLS.load(Ordering::SeqCst), 2);
 
             SetUnhandledExceptionFilter(original);
