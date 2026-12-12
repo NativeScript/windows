@@ -388,6 +388,37 @@ pub(crate) fn clear_pending_exception(env: &Env) {
     }
 }
 
+/// `new Function(...params, body)`. An engine run with eval disabled (as an embedder may) refuses the
+/// `Function` constructor but not `napi_run_script`, the embedder's own entry point, which then compiles it
+/// instead. The constructor comes first: not every engine shim provides `napi_run_script`.
+pub(crate) fn compile_function(env: &Env, params: &[&str], body: &str) -> napi::Result<JsFunction> {
+    thread_local! {
+        static CONSTRUCTOR_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !CONSTRUCTOR_REFUSED.with(|r| r.get()) {
+        let constructor: JsFunction = env.get_global()?.get_named_property("Function")?;
+        let mut args = Vec::with_capacity(params.len() + 1);
+        for param in params {
+            args.push(env.create_string(param)?);
+        }
+        args.push(env.create_string(body)?);
+        match constructor.new_instance(&args) {
+            Ok(f) => return Ok(unsafe { JsFunction::from_raw_unchecked(env.raw(), f.raw()) }),
+            Err(_) => {
+                clear_pending_exception(env);
+                CONSTRUCTOR_REFUSED.with(|r| r.set(true));
+            }
+        }
+    }
+    let source = env.create_string(&format!("(function anonymous({}\n) {{\n{}\n}})", params.join(","), body))?;
+    let mut result: sys::napi_value = std::ptr::null_mut();
+    let status = unsafe { sys::napi_run_script(env.raw(), source.raw(), &mut result) };
+    if status != sys::Status::napi_ok || result.is_null() {
+        return Err(napi::Error::new(napi::Status::from(status), "napi_run_script failed".to_owned()));
+    }
+    Ok(unsafe { JsFunction::from_raw_unchecked(env.raw(), result) })
+}
+
 /// Throw a JS Error with `msg`.
 pub fn throw_js_error(env: &Env, msg: &str) {
     let cmsg = std::ffi::CString::new(msg).unwrap_or_default();

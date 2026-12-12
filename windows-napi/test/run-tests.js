@@ -1,5 +1,6 @@
 // Runs every *-test.js suite in its own process (they each call process.exit) and aggregates the
-// "N passed, N failed" tallies. lifecycle-test needs --expose-gc to force GC.
+// "N passed, N failed" tallies. lifecycle-test needs --expose-gc to force GC; no-eval-test runs
+// with eval and the Function constructor disabled.
 //   node test/run-tests.js
 const { execFileSync } = require('child_process');
 const fs = require('fs');
@@ -8,9 +9,13 @@ const fs = require('fs');
 const suites = fs.readdirSync(__dirname).filter((f) => /-test\d*\.js$/.test(f)).sort();
 let pass = 0, fail = 0;
 const broken = [];
+const flags = {
+  'lifecycle-test.js': ['--expose-gc'],
+  'no-eval-test.js': ['--disallow-code-generation-from-strings'],
+};
 
 for (const s of suites) {
-  const args = s === 'lifecycle-test.js' ? ['--expose-gc', s] : [s];
+  const args = [...(flags[s] || []), s];
   let out = '', crashed = false;
   try {
     out = execFileSync('node', args, { cwd: __dirname, encoding: 'utf8' });

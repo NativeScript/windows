@@ -701,10 +701,7 @@ pub fn install_win32(env: &Env) -> napi::Result<()> {
         env.create_function_from_closure("__nsWin32Callback", callback)?,
     )?;
 
-    let func_ctor: JsFunction = global.get_named_property("Function")?;
-    let installer_obj = func_ctor.new_instance(&[env.create_string(WIN32_JS)?])?;
-    let installer: JsFunction = unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
-    installer.call_without_args(None)?;
+    crate::napi_engine::value::compile_function(env, &[], WIN32_JS)?.call_without_args(None)?;
     Ok(())
 }
 
