@@ -222,7 +222,8 @@ namespace __PROJECT_NAME__
         //      smooth on high-refresh displays.
         //   2. A low-frequency DispatcherQueueTimer heartbeat — keeps timers/promise continuations
         //      running even when Rendering stops firing (e.g. the window is minimised or fully occluded,
-        //      so the compositor idles and stops raising Rendering).
+        //      so the compositor idles and stops raising Rendering). It stays quiet while frames arrive:
+        //      a pump between frames would also run requestAnimationFrame callbacks off the vsync.
         // Either way the actual pump runs as an ordinary dispatcher work item OUTSIDE the render walk,
         // where mutating the tree is legal. _pumpQueued keeps at most one pump in flight, so the two
         // sources never double-pump and work items can't pile up. All fields are touched only on the UI
@@ -230,6 +231,7 @@ namespace __PROJECT_NAME__
         private DispatcherQueue _dispatcherQueue;
         private DispatcherQueueTimer _pumpHeartbeat;
         private bool _pumpQueued;
+        private long _lastRenderFrame;
 
         private void StartPump()
         {
@@ -260,9 +262,20 @@ namespace __PROJECT_NAME__
         }
 
         // Inside XAML's render walk — only schedule; never pump or touch the tree here.
-        private void OnRenderFrame(object sender, object e) => SchedulePump();
+        private void OnRenderFrame(object sender, object e)
+        {
+            _lastRenderFrame = Environment.TickCount64;
+            SchedulePump();
+        }
 
-        private void OnPumpHeartbeat(DispatcherQueueTimer sender, object args) => SchedulePump();
+        private void OnPumpHeartbeat(DispatcherQueueTimer sender, object args)
+        {
+            if (Environment.TickCount64 - _lastRenderFrame < 100)
+            {
+                return;
+            }
+            SchedulePump();
+        }
 
         private void SchedulePump()
         {

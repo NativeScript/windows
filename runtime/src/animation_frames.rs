@@ -1,13 +1,14 @@
 //! `requestAnimationFrame` for the classic engine.
 //!
 //! JS queues callbacks (the prelude's `requestAnimationFrame`) and asks for a frame with
-//! `__nsRequestFrame()`. The host's pump (`runtime_pump_timers`, which the app template drives
-//! once per compositor frame from `CompositionTarget.Rendering`, outside the render walk) then
-//! runs the queued callbacks once and drains microtasks, which is where rendering work such as
-//! canvas presents happens. Nothing waits for vsync on the UI thread, and a continuous rAF loop
-//! gives the dispatcher back between frames. A worker's frames follow the UI thread's: each pump
-//! there hands a frame to every worker that asked for one. The compositor stops raising frames
-//! while nothing on screen changes, so a worker not handed one in time takes its own.
+//! `__nsRequestFrame()`. The host pumps once per compositor frame (`runtime_pump_timers`, driven
+//! from `CompositionTarget.Rendering`, outside the render walk), which runs the queued callbacks
+//! once and then drains microtasks. Nothing on the UI thread waits for vsync, so a continuous rAF
+//! loop still hands the dispatcher back between frames.
+//!
+//! Workers follow the UI thread: each pump hands a frame to every worker that asked for one. When
+//! the compositor stops producing frames (the window is minimized or occluded), a worker that
+//! hasn't been handed one in time takes its own.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};

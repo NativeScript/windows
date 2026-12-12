@@ -243,12 +243,16 @@ fn on_launched() {
 /// Drives the runtime like the WinUI template (App.xaml.cs StartPump): JS timers, rAF callbacks,
 /// native-addon completions and microtasks run from `runtime_pump_timers`, scheduled once per frame
 /// by CompositionTarget.Rendering plus a 100 ms DispatcherQueueTimer heartbeat for when frames stop.
+/// The heartbeat stays quiet while frames arrive, so rAF callbacks only run on the vsync.
 /// The pump itself runs as a separate dispatcher work item, never inside XAML's render walk (JS
 /// mutating the tree there trips XAML's re-entrancy fail-fast), and at most one is queued at a time.
 fn start_pump() -> Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
     use windows::System::{DispatcherQueue, DispatcherQueueHandler};
     static QUEUED: AtomicBool = AtomicBool::new(false);
+    static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
+    let start = Instant::now();
 
     let queue = DispatcherQueue::GetForCurrentThread()?;
     let schedule = {
@@ -270,6 +274,7 @@ fn start_pump() -> Result<()> {
 
     let on_frame = schedule.clone();
     xaml::composition_target_on_rendering(&windows::Foundation::EventHandler::new(move |_, _| {
+        LAST_FRAME_MS.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
         on_frame();
         Ok(())
     }))?;
@@ -280,7 +285,10 @@ fn start_pump() -> Result<()> {
     })?;
     timer.SetIsRepeating(true)?;
     timer.Tick(&windows::Foundation::TypedEventHandler::new(move |_, _| {
-        schedule();
+        let since_frame = start.elapsed().as_millis() as u64 - LAST_FRAME_MS.load(Ordering::Relaxed);
+        if since_frame >= 100 {
+            schedule();
+        }
         Ok(())
     }))?;
     timer.Start()?;
