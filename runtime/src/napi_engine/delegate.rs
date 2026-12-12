@@ -555,11 +555,7 @@ pub fn install_as_delegate(env: &Env) -> napi::Result<()> {
         })?;
     global.set_named_property("__nsAsDelegate", as_delegate_fn)?;
 
-    let func_ctor: JsFunction = global.get_named_property("Function")?;
-    let body = env.create_string(AS_DELEGATE_HELPER_JS)?;
-    let installer_obj = func_ctor.new_instance(&[body])?;
-    let installer: JsFunction = unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
-    installer.call_without_args(None)?;
+    crate::napi_engine::value::compile_function(env, &[], AS_DELEGATE_HELPER_JS)?.call_without_args(None)?;
     Ok(())
 }
 

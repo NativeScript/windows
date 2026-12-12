@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
-use napi::{CallContext, Env, JsFunction, JsNumber, JsObject, JsUnknown, NapiRaw, NapiValue, ValueType};
+use napi::{CallContext, Env, JsNumber, JsObject, JsUnknown, NapiRaw, NapiValue, ValueType};
 use windows_core::{IInspectable, Interface};
 
 use crate::napi_engine::value::{as_unknown, external_from_ptr, ptr_from_external};
@@ -120,11 +120,7 @@ pub fn install_items_source(env: &Env) -> napi::Result<()> {
         })?;
     global.set_named_property("__nsResetItemsSource", reset_fn)?;
 
-    let func_ctor: JsFunction = global.get_named_property("Function")?;
-    let body = env.create_string(ITEMS_SOURCE_HELPERS_JS)?;
-    let installer_obj = func_ctor.new_instance(&[body])?;
-    let installer: JsFunction = unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
-    installer.call_without_args(None)?;
+    crate::napi_engine::value::compile_function(env, &[], ITEMS_SOURCE_HELPERS_JS)?.call_without_args(None)?;
     Ok(())
 }
 

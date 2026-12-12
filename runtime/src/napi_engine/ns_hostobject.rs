@@ -616,9 +616,9 @@ pub fn build_host_instance(
 }
 
 /// Wrap the native ctor body in a source-compiled JS function (see call site for why). The
-/// factory is built through the global `Function` constructor: `Function('native',
-/// 'sharedProto', 'clsName', BODY)` yields a function that closes over nothing, takes the three
-/// values as parameters, and returns the public constructor.
+/// factory is `Function('native', 'sharedProto', 'clsName', 'sealed', BODY)`
+/// (`value::compile_function`): a function that closes over nothing, takes the values as
+/// parameters, and returns the public constructor.
 fn make_ctor_wrapper(
     env: &Env,
     impl_fn: &JsFunction,
@@ -656,20 +656,7 @@ function Ctor() {
 }
 try { Object.defineProperty(Ctor, 'name', { value: clsName, configurable: true }); } catch (e) {}
 return Ctor;"#;
-    let global = env.get_global()?;
-    let function_ctor_unknown: JsUnknown = global.get_named_property("Function")?;
-    let function_ctor: JsFunction = unsafe { function_ctor_unknown.cast() };
-    let factory_unknown = function_ctor.call(
-        None,
-        &[
-            as_unknown(env, env.create_string("native")?),
-            as_unknown(env, env.create_string("sharedProto")?),
-            as_unknown(env, env.create_string("clsName")?),
-            as_unknown(env, env.create_string("sealed")?),
-            as_unknown(env, env.create_string(BODY)?),
-        ],
-    )?;
-    let factory: JsFunction = unsafe { factory_unknown.cast() };
+    let factory = crate::napi_engine::value::compile_function(env, &["native", "sharedProto", "clsName", "sealed"], BODY)?;
     let wrapper_unknown = factory.call(
         None,
         &[
@@ -744,8 +731,8 @@ pub fn build_host_ctor(env: &Env, class_name: &str, declaration: Decl) -> napi::
         Ok(as_unknown(env, obj))
     })?;
 
-    // The public constructor is a REAL JS function (built through the global `Function`
-    // constructor) so `new.target` is plain JS semantics on every engine — the napi
+    // The public constructor is a REAL JS function (compiled from source,
+    // `value::compile_function`) so `new.target` is plain JS semantics on every engine — the napi
     // `napi_get_new_target` / callback-`this` routes are unreliable or absent on some
     // standalone shims (QuickJS passes new.target as `this`; JSC's C API has neither).
     // It enforces construct-only calls and, for `class Sub extends WinRTClass`, re-links the

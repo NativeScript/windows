@@ -1377,11 +1377,7 @@ pub fn install_dotnet(env: &Env) -> napi::Result<()> {
 
     crate::dotnet::set_js_callback_dispatcher(napi_invoke_dotnet_js_callback);
 
-    let func_ctor: JsFunction = global.get_named_property("Function")?;
-    let body = env.create_string(DOTNET_HELPERS_JS)?;
-    let installer_obj = func_ctor.new_instance(&[body])?;
-    let installer: JsFunction = unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
-    installer.call_without_args(None)?;
+    crate::napi_engine::value::compile_function(env, &[], DOTNET_HELPERS_JS)?.call_without_args(None)?;
     Ok(())
 }
 

@@ -9,13 +9,13 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Once;
 
-use napi::{sys, CallContext, Env, JsFunction, JsObject, JsUnknown, NapiRaw, NapiValue, ValueType};
+use napi::{sys, CallContext, Env, JsObject, JsUnknown, NapiRaw, NapiValue, ValueType};
 use windows::core::{IUnknown, Interface};
 use windows::Storage::Streams::IBuffer;
 use windows::Win32::System::WinRT::IBufferByteAccess;
 
 use crate::napi_engine::value::{
-    as_unknown, buffer_data, js_to_rust_string, ptr_from_external, try_get_external_handle,
+    as_unknown, buffer_data, compile_function, js_to_rust_string, ptr_from_external, try_get_external_handle,
 };
 
 /// A fresh UUID string, `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, generated via `CoCreateGuid`.
@@ -267,8 +267,7 @@ fn typed_value_cb(ctx: &CallContext, name: &str) -> napi::Result<JsUnknown> {
 }
 
 /// Install the `interop.*` surface: the `__ns*` natives + the `NSWinRT.interop` JS layer,
-/// shared by the Node addon and every standalone engine. Idempotent. The JS is run via the
-/// global `Function` ctor rather than `napi_run_script`, which not every engine shim provides.
+/// shared by the Node addon and every standalone engine. Idempotent.
 pub fn install_interop(env: &Env) -> napi::Result<()> {
     let mut global = env.get_global()?;
 
@@ -348,18 +347,13 @@ pub fn install_interop(env: &Env) -> napi::Result<()> {
     let subtle_fn = env.create_function_from_closure("__nsSubtle", crate::napi_engine::subtle::call)?;
     global.set_named_property("__nsSubtle", subtle_fn)?;
 
-    let func_ctor: JsFunction = global.get_named_property("Function")?;
     let sources = [
         INTEROP_HELPERS_JS,
         include_str!("../js/events.js"),
         include_str!("../js/crypto.js"),
     ];
     for source in sources {
-        let body = env.create_string(source)?;
-        let installer_obj = func_ctor.new_instance(&[body])?;
-        let installer: JsFunction =
-            unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
-        installer.call_without_args(None)?;
+        compile_function(env, &[], source)?.call_without_args(None)?;
     }
     Ok(())
 }
