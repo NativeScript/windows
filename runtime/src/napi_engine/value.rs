@@ -388,12 +388,33 @@ pub(crate) fn clear_pending_exception(env: &Env) {
     }
 }
 
+/// An embedder's functions compiled ahead of time, such as engine bytecode built with the app. Given the
+/// source `compile_function` would compile, `(function anonymous(<params>\n) {\n<body>\n})`, it returns the
+/// function that source evaluates to, or None to have it compiled from source. The runtime only calls the
+/// function it gets, so a lookup may return the same one every time.
+pub type Precompiled = fn(&Env, &str) -> napi::Result<Option<JsFunction>>;
+
+static PRECOMPILED: std::sync::OnceLock<Precompiled> = std::sync::OnceLock::new();
+
+/// Registers the lookup `compile_function` asks before compiling anything. Call it before the runtime
+/// installs its JavaScript: what is already installed stays compiled from source. Once per process;
+/// false if a lookup was already registered.
+pub fn set_precompiled(lookup: Precompiled) -> bool {
+    PRECOMPILED.set(lookup).is_ok()
+}
+
 /// `new Function(...params, body)`. An engine run with eval disabled (as an embedder may) refuses the
 /// `Function` constructor but not `napi_run_script`, the embedder's own entry point, which then compiles it
 /// instead. The constructor comes first, so where eval is allowed nothing changes.
 pub(crate) fn compile_function(env: &Env, params: &[&str], body: &str) -> napi::Result<JsFunction> {
     thread_local! {
         static CONSTRUCTOR_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let source = || format!("(function anonymous({}\n) {{\n{}\n}})", params.join(","), body);
+    if let Some(lookup) = PRECOMPILED.get() {
+        if let Some(f) = lookup(env, &source())? {
+            return Ok(f);
+        }
     }
     if !CONSTRUCTOR_REFUSED.with(|r| r.get()) {
         let constructor: JsFunction = env.get_global()?.get_named_property("Function")?;
@@ -410,7 +431,7 @@ pub(crate) fn compile_function(env: &Env, params: &[&str], body: &str) -> napi::
             }
         }
     }
-    let source = env.create_string(&format!("(function anonymous({}\n) {{\n{}\n}})", params.join(","), body))?;
+    let source = env.create_string(&source())?;
     let mut result: sys::napi_value = std::ptr::null_mut();
     let status = unsafe { sys::napi_run_script(env.raw(), source.raw(), &mut result) };
     if status != sys::Status::napi_ok || result.is_null() {

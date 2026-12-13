@@ -26,6 +26,12 @@ export declare function releaseDelegate(ptr: number): number
 export declare function callStaticMethod(className: string, methodName: string, args: Array<unknown>): unknown
 /** Call an instance WinRT method on a pointer external returned by a previous call. */
 export declare function callInstanceMethod(instance: unknown, className: string, methodName: string, args: Array<unknown>): unknown
+/** Registers the stand-in lookup; false if one was already registered. */
+export declare function usePrecompiledFunctions(): boolean
+/** Whether the lookup returns functions (true) or leaves every source to be compiled (false). */
+export declare function answerPrecompiled(answer: boolean): void
+/** Every source the lookup was handed, in order. */
+export declare function precompiledSources(): Array<string>
 /**
  * Build a native-backed JS `Proxy`. Reads/writes flow through Rust trap callbacks into a
  * shared native map — the exact shape `ns_proxy.rs` will take under Node-API.
