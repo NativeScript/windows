@@ -310,7 +310,7 @@ if (!nativeBinding) {
   throw new Error(`Failed to load native binding`)
 }
 
-const { formatValue, tableFor, makeDelegate, invokeDelegate, releaseDelegate, callStaticMethod, callInstanceMethod, makeNativeProxy, ffiRoundtrip, pointerValue, makeExternal, bufferInfo, structPtr, writeReadPtr, outParamValue, setOutParam, structFieldBytes, boxTyped, pumpMessages, lastError, installGlobals, getNamespace, nsUuid, createWindow, attachCompositorToWindow, pollWindowEvents, getWindowSize, setWindowTitle, xamlHostCreate, xamlHostSetListener, xamlHostPlace, xamlHostShow, xamlHostHide, xamlHostIsVisible, xamlHostDestroy, foregroundWindow, activateWindow, enableWindow, windowProcessId, classIsSealed, registerWinmd, scanWinmdDir, arrayBufferFromBuffer, installInterop, installDotnet, installWin32 } = nativeBinding
+const { formatValue, tableFor, makeDelegate, invokeDelegate, releaseDelegate, callStaticMethod, callInstanceMethod, usePrecompiledFunctions, answerPrecompiled, precompiledSources, makeNativeProxy, ffiRoundtrip, pointerValue, makeExternal, bufferInfo, structPtr, writeReadPtr, outParamValue, setOutParam, structFieldBytes, boxTyped, pumpMessages, lastError, installGlobals, getNamespace, nsUuid, createWindow, attachCompositorToWindow, pollWindowEvents, getWindowSize, setWindowTitle, xamlHostCreate, xamlHostSetListener, xamlHostPlace, xamlHostShow, xamlHostHide, xamlHostIsVisible, xamlHostDestroy, foregroundWindow, activateWindow, enableWindow, windowProcessId, classIsSealed, registerWinmd, scanWinmdDir, arrayBufferFromBuffer, installInterop, installDotnet, installWin32 } = nativeBinding
 
 module.exports.formatValue = formatValue
 module.exports.tableFor = tableFor
@@ -319,6 +319,9 @@ module.exports.invokeDelegate = invokeDelegate
 module.exports.releaseDelegate = releaseDelegate
 module.exports.callStaticMethod = callStaticMethod
 module.exports.callInstanceMethod = callInstanceMethod
+module.exports.usePrecompiledFunctions = usePrecompiledFunctions
+module.exports.answerPrecompiled = answerPrecompiled
+module.exports.precompiledSources = precompiledSources
 module.exports.makeNativeProxy = makeNativeProxy
 module.exports.ffiRoundtrip = ffiRoundtrip
 module.exports.pointerValue = pointerValue

@@ -10,6 +10,7 @@ use napi_derive::napi;
 mod console_test;
 mod delegate_test;
 mod invoke_test;
+mod precompiled_test;
 mod proxy_test;
 mod value_test;
 
