@@ -91,3 +91,19 @@ tooling enabled:
 ```powershell
 .\build.ps1 -Profile release-with-devtools -NativeArch x64
 ```
+
+Apps and plugins can implement protocol domains V8 doesn't have with `ns:inspector`:
+
+```js
+import { emit, handle, on, provide } from 'ns:inspector';
+
+provide('MyDomain');
+on('enable', 'MyDomain', (session) => session.emit('MyDomain.thingChanged', { name: 'first' }));
+handle('MyDomain.getThing', ({ name }, session, next) => (things.has(name) ? { thing: things.get(name) } : next()));
+emit('MyDomain.thingChanged', { name: 'second' });
+```
+
+Its commands reach `ns:inspector`'s handlers first, then a `__registerDomainDispatcher` object for
+the domain, then V8, which answers that it doesn't know them. One frontend connects at a time. On
+the Node-API engines, in workers and in builds without DevTools the module loads, but no frontend
+can enable a domain.

@@ -2244,6 +2244,22 @@ const BUILTIN_EXPORTS: &[(&str, &[&str])] = &[
     ("ns:interop", &["NativeClass", "initializer"]),
     ("ns:native", &["namespace", "resolve", "tryResolve"]),
     ("ns:util", &["inspect", "format", "TextEncoder", "TextDecoder"]),
+    (
+        "ns:inspector",
+        &[
+            "provide",
+            "handle",
+            "on",
+            "emit",
+            "isEnabled",
+            "sessions",
+            "subtype",
+            "ProtocolError",
+            "monotonicTime",
+            "wallTime",
+            "captureStackTrace",
+        ],
+    ),
     ("node:module", &["createRequire"]),
     ("node:url", &["fileURLToPath", "pathToFileURL"]),
     ("node:util", &["inspect", "format", "TextEncoder", "TextDecoder"]),
@@ -9366,7 +9382,6 @@ impl Drop for Runtime {
         crate::websocket::clear_thread_sockets();
         crate::globals::url::clear_thread_url_ctor();
         crate::inspector::clear_thread_dispatchers();
-        crate::global_fns::clear_thread_dispatchers();
         ISOLATE.with(|cell| *cell.borrow_mut() = None);
         DELEGATE_ISOLATE_PTR.with(|cell| cell.set(std::ptr::null_mut()));
         // A queued drain work item may never run once the host's dispatcher
@@ -9434,6 +9449,9 @@ mod esm_http_test;
 
 #[cfg(all(test, feature = "classic"))]
 mod instance_cache_test;
+
+#[cfg(all(test, feature = "classic"))]
+mod inspector_test;
 
 #[cfg(all(test, feature = "classic"))]
 mod interop_test;
