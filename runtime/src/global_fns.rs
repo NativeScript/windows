@@ -15,7 +15,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::type_description::build_runtime_type_descriptor;
 use crate::dotnet::{bin_write_str16, bin_write_str32};
 use crate::{normalize_js_path, proxy_manifests, throw_js_error, try_resolve_with_known_extensions, ASYNC_PUMP_HOOK};
-use std::cell::RefCell;
 use std::ffi::c_void;
 
 extern "system" {
@@ -23,14 +22,6 @@ extern "system" {
 }
 
 const LMEM_FIXED: u32 = 0x0000;
-
-#[cfg(feature = "devtools")]
-use runtime_devtools::{DevtoolsServer, DevtoolsServerConfig};
-
-#[cfg(feature = "devtools")]
-thread_local!(static DEVTOOLS_SERVER: RefCell<Option<DevtoolsServer>> = RefCell::new(None));
-
-thread_local!(static INSPECTOR_DOMAIN_DISPATCHERS: RefCell<HashMap<String, v8::Global<v8::Value>>> = RefCell::new(HashMap::new()));
 
 // Set once `Runtime::drop` has torn down the WinRT apartment (RoUninitialize).
 // Backing-store deleters that hold COM refs consult this so they skip the
@@ -58,14 +49,6 @@ pub(crate) fn drop_unless_com_teardown<T>(value: T) {
         drop(value);
     }
 }
-
-/// Drop cached inspector dispatcher handles (isolate-tied `v8::Global`s).
-/// Called from `Runtime::drop` while the isolate is still alive.
-pub(crate) fn clear_thread_dispatchers() {
-    INSPECTOR_DOMAIN_DISPATCHERS.with(|m| m.borrow_mut().clear());
-}
-
-const INSPECTOR_DISPATCHERS_GLOBAL: &str = "__nsInspectorDomainDispatchers";
 
 pub(crate) fn value_to_string(
     scope: &mut v8::PinScope<'_, '_>,
@@ -344,8 +327,8 @@ pub(crate) fn handle_host_wait_for_async(
 
 // Inspector helpers moved to `inspector.rs`.
 pub(crate) use crate::inspector::{
-    handle_inspector_send_event, handle_inspector_timestamp, handle_register_domain_dispatcher,
-    maybe_attach_devtools,
+    handle_inspector_send_event, handle_inspector_timestamp, handle_ns_inspector_binding,
+    handle_ns_inspector_module, handle_register_domain_dispatcher,
 };
 
 pub(crate) fn handle_enqueue_microtask(
@@ -4477,6 +4460,8 @@ pub(crate) fn init_async_helpers(
     );
     register!("__inspectorSendEvent", handle_inspector_send_event);
     register!("__inspectorTimestamp", handle_inspector_timestamp);
+    register!("__nsInspectorBinding", handle_ns_inspector_binding);
+    register!("__nsInspectorModule", handle_ns_inspector_module);
 
     // Initialize native timers scheduler (non-blocking). This registers a
     // pump into `ASYNC_PUMP_HOOK` so blocking waits will also process timers.
@@ -4513,6 +4498,4 @@ pub(crate) fn init_async_helpers(
     crate::worker_support::install_worker_runtime(scope);
     crate::hmr_support::install_hmr_support(scope);
     crate::livesync::install_livesync_support(scope);
-    // Attempt to attach the DevTools server (no-op if built without `devtools`).
-    maybe_attach_devtools(scope);
 }

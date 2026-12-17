@@ -58,7 +58,6 @@ fn install_panic_hook() {
     });
 }
 
-// ── DIAGNOSTIC: vectored exception handler ──────────────────────────────────
 // Captures the runtime's "last WinRT calls" ring buffer + native fault info to a
 // file the moment a fatal native exception (severity-error, e.g. a XAML RoFailFast
 // stowed exception 0xC000027B) is raised — before the process is torn down.
@@ -154,7 +153,60 @@ fn install_veh() {
 }
 
 #[cfg(feature = "devtools")]
-use runtime_devtools::{DevtoolsServer, DevtoolsServerConfig};
+use runtime_devtools::{DevtoolsHandle, DevtoolsServer, DevtoolsServerConfig, Embedder};
+
+/// The runtime's inspector natives reach the server through this.
+#[cfg(feature = "devtools")]
+struct Host(DevtoolsHandle);
+
+#[cfg(feature = "devtools")]
+impl runtime::inspector::InspectorHost for Host {
+    fn connection(&self) -> Option<u64> {
+        self.0.connection()
+    }
+
+    fn send(&self, message: &str) {
+        self.0.send(message);
+    }
+
+    fn with_session(&self, f: &mut dyn FnMut(&v8::inspector::V8InspectorSession)) {
+        self.0.with_session(f);
+    }
+
+    fn skip_all_pauses(&self, skip: bool) {
+        self.0.skip_all_pauses(skip);
+    }
+}
+
+#[cfg(feature = "devtools")]
+struct Embed;
+
+#[cfg(feature = "devtools")]
+impl Embedder for Embed {
+    fn dispatch(&self, connection: u64, message: &str, paused: bool) -> bool {
+        runtime::inspector::dispatch(connection, message, paused)
+    }
+
+    fn closed(&self, connection: u64) {
+        runtime::inspector::closed(connection);
+    }
+
+    fn value_subtype<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) -> Option<v8::UniquePtr<v8::inspector::StringBuffer>> {
+        runtime::inspector::value_subtype(scope, value)
+    }
+
+    fn description_for_value_subtype<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) -> Option<v8::UniquePtr<v8::inspector::StringBuffer>> {
+        runtime::inspector::description_for_value_subtype(scope, value)
+    }
+}
 
 #[cfg(feature = "devtools")]
 thread_local! {
@@ -340,8 +392,6 @@ pub extern "C" fn runtime_free_protected_string(ptr: *mut c_char) {
     }
 }
 
-// ─── Devtools FFI ─────────────────────────────────────────────────────────────
-
 #[no_mangle]
 pub extern "C" fn runtime_has_devtools() -> bool {
     cfg!(feature = "devtools")
@@ -366,21 +416,17 @@ pub extern "C" fn runtime_devtools_start(runtime: i64, port: u16) -> *mut c_char
         runtime::debug_output(s);
     }));
 
-    let dispatcher: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>> =
-        Some(Arc::new(|msg: &str| {
-            runtime::inspector::try_dispatch_inspector_message_to_js(msg)
-        }));
-
     match DevtoolsServer::attach(
         &config,
         rt.isolate_mut(),
         &global_ctx,
         forwarder,
-        dispatcher,
+        Some(std::rc::Rc::new(Embed)),
     ) {
         Err(_) => std::ptr::null_mut(),
         Ok(server) => {
             let ws_url = server.endpoint().websocket_url.clone();
+            runtime::inspector::set_host(Some(std::rc::Rc::new(Host(server.handle()))));
 
             runtime::ASYNC_PUMP_HOOK.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(|| {

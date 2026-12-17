@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 
 [features]
-devtools = ["dep:runtime-devtools"]
+devtools = ["dep:runtime-devtools", "dep:v8"]
 # Always run V8 with --jitless (Xbox). Without it, jitless is still picked automatically when the
 # process cannot make memory executable (runtime/src/jit_policy.rs).
 jitless = ["runtime/jitless"]
@@ -26,3 +26,4 @@ xbox = ["jitless", "runtime/uwp"]
 runtime = { path = "../runtime" }
 ctrlc = "3.4"
 runtime-devtools = { path = "../runtime-devtools", optional = true }
+v8 = { version = "158", optional = true }

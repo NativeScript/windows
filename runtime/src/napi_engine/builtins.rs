@@ -1,6 +1,6 @@
 //! Natives behind the shared builtin modules (runtime/src/js/builtins.js) on the napi engines:
-//! `ns:runtime` config, the native-object hint `inspect` uses, and the loop turn
-//! `createPumpingRequire` drives.
+//! `ns:runtime` config, the native-object hint `inspect` uses, the loop turn
+//! `createPumpingRequire` drives, and `ns:inspector`'s source (no inspector: its stub binding).
 
 use napi::{CallContext, Env, JsUnknown, ValueType};
 
@@ -74,5 +74,14 @@ pub fn install_builtin_natives(env: &Env) -> napi::Result<()> {
         ctx.env.get_undefined()
     })?;
     global.set_named_property("__nsRunLoopTurn", turn)?;
+
+    let inspector = env.create_function_from_closure("__nsInspectorModule", |ctx: CallContext| {
+        crate::napi_engine::value::compile_function(
+            ctx.env,
+            &["exports", "binding", "primordials"],
+            include_str!("../js/ns-inspector.js"),
+        )
+    })?;
+    global.set_named_property("__nsInspectorModule", inspector)?;
     Ok(())
 }

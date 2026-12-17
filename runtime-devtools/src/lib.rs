@@ -1,9 +1,11 @@
 use anyhow::Result;
 use parking_lot::Mutex;
 use serde_json::Value as JsonValue;
+use std::cell::Cell;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
@@ -13,8 +15,6 @@ use v8::inspector::{
     V8InspectorClientImpl, V8InspectorClientTrustLevel, V8InspectorSession,
 };
 use v8::UniquePtr;
-
-// ─── Public types ─────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevtoolsServerConfig {
@@ -37,7 +37,149 @@ pub struct DevtoolsEndpoint {
     pub frontend_url: String,
 }
 
-// ─── Channel impl (V8 → WS outbound) ─────────────────────────────────────────
+/// What the embedder adds to V8's inspector. Called on the V8 thread.
+pub trait Embedder {
+    /// A frontend's command for a domain V8 doesn't implement, also while paused; `false` passes
+    /// it on to V8, which answers that it doesn't know it.
+    fn dispatch(&self, connection: u64, message: &str, paused: bool) -> bool;
+    /// Frontend `connection` left.
+    fn closed(&self, connection: u64);
+    fn value_subtype<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) -> Option<UniquePtr<StringBuffer>>;
+    fn description_for_value_subtype<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) -> Option<UniquePtr<StringBuffer>>;
+}
+
+/// Id of the commands the runtime sends the session itself; their answers stay here.
+const OWN_COMMAND: i32 = i32::MIN;
+
+/// Frontend connections, numbered from 1 and never reused.
+static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// From the server thread to the V8 thread, in order.
+enum Inbound {
+    Opened(u64),
+    Message(u64, String),
+    Closed(u64),
+}
+
+/// V8-thread state the server, its client and its handles share.
+struct Shared {
+    session_ptr: Arc<AtomicUsize>,
+    /// the connected frontend, 0 for none
+    connection: Cell<u64>,
+    /// the frontend's own `Debugger.setSkipAllPauses`
+    skip_all_pauses: Cell<bool>,
+    embedder: Option<Rc<dyn Embedder>>,
+}
+
+impl Shared {
+    fn dispatch_to_v8(&self, message: &str) {
+        let ptr = self.session_ptr.load(Ordering::Acquire);
+        if ptr != 0 {
+            // SAFETY: session_ptr is zeroed in DevtoolsServer::drop before the session is freed,
+            // and only the V8 thread dispatches.
+            unsafe {
+                (*(ptr as *const V8InspectorSession))
+                    .dispatch_protocol_message(StringView::from(message.as_bytes()));
+            }
+        }
+    }
+
+    fn handle(&self, item: Inbound, paused: bool) {
+        match item {
+            Inbound::Opened(connection) => {
+                self.connection.set(connection);
+                self.skip_all_pauses.set(false);
+            }
+            Inbound::Closed(connection) => {
+                if self.connection.get() == connection {
+                    self.connection.set(0);
+                }
+                if let Some(embedder) = &self.embedder {
+                    embedder.closed(connection);
+                }
+            }
+            Inbound::Message(connection, message) => {
+                if connection != self.connection.get() {
+                    return;
+                }
+                let method = method_of(&message);
+                let v8_method = method.is_none_or(|m| {
+                    V8InspectorSession::can_dispatch_method(StringView::from(m.as_bytes()))
+                });
+                if v8_method {
+                    match method {
+                        Some("Debugger.setSkipAllPauses") => self.skip_all_pauses.set(
+                            serde_json::from_str::<JsonValue>(&message)
+                                .is_ok_and(|m| m["params"]["skip"] == true),
+                        ),
+                        Some("Debugger.enable" | "Debugger.disable") => {
+                            self.skip_all_pauses.set(false)
+                        }
+                        _ => {}
+                    }
+                } else if self
+                    .embedder
+                    .as_ref()
+                    .is_some_and(|e| e.dispatch(connection, &message, paused))
+                {
+                    return;
+                }
+                self.dispatch_to_v8(&message);
+            }
+        }
+    }
+}
+
+/// `"method":"Domain.name"` of a CDP message, without parsing all of it.
+fn method_of(message: &str) -> Option<&str> {
+    let start = message.find("\"method\":\"")? + 10;
+    let end = message[start..].find('"')?;
+    Some(&message[start..start + end])
+}
+
+/// The server's frontend and session, for the embedder. Use on the V8 thread.
+#[derive(Clone)]
+pub struct DevtoolsHandle {
+    shared: Rc<Shared>,
+    outbound_tx: SyncSender<String>,
+}
+
+impl DevtoolsHandle {
+    pub fn connection(&self) -> Option<u64> {
+        Some(self.shared.connection.get()).filter(|&c| c != 0)
+    }
+
+    /// Sends a message to the connected frontend.
+    pub fn send(&self, message: &str) {
+        if self.connection().is_some() {
+            let _ = self.outbound_tx.try_send(message.to_string());
+        }
+    }
+
+    /// `None` once the server is gone.
+    pub fn with_session<R>(&self, f: impl FnOnce(&V8InspectorSession) -> R) -> Option<R> {
+        let ptr = self.shared.session_ptr.load(Ordering::Acquire);
+        // SAFETY: as in Shared::dispatch_to_v8.
+        (ptr != 0).then(|| f(unsafe { &*(ptr as *const V8InspectorSession) }))
+    }
+
+    /// Stops every pause, or with `false` puts back the frontend's own setting.
+    pub fn skip_all_pauses(&self, skip: bool) {
+        let skip = skip || self.shared.skip_all_pauses.get();
+        let message = format!(
+            r#"{{"id":{OWN_COMMAND},"method":"Debugger.setSkipAllPauses","params":{{"skip":{skip}}}}}"#
+        );
+        self.shared.dispatch_to_v8(&message);
+    }
+}
 
 struct DevtoolsChannel {
     tx: SyncSender<String>,
@@ -201,7 +343,10 @@ fn try_format_inspector_message(s: &str) -> Option<String> {
 }
 
 impl ChannelImpl for DevtoolsChannel {
-    fn send_response(&self, _call_id: i32, message: UniquePtr<StringBuffer>) {
+    fn send_response(&self, call_id: i32, message: UniquePtr<StringBuffer>) {
+        if call_id == OWN_COMMAND {
+            return;
+        }
         if let Some(buf) = message.as_ref() {
             let s = string_buffer_to_string(buf);
             if let Some(fwd) = &self.forwarder {
@@ -226,37 +371,45 @@ impl ChannelImpl for DevtoolsChannel {
     fn flush_protocol_notifications(&self) {}
 }
 
-// ─── Client impl (breakpoint pause loop) ─────────────────────────────────────
-
 struct DevtoolsClient {
     isolate: *mut v8::Isolate,
     context: v8::Global<v8::Context>,
     paused: Arc<AtomicBool>,
     debugger_released: Arc<AtomicBool>,
-    inbound_rx: Arc<Mutex<Receiver<String>>>,
-    session_ptr: Arc<AtomicUsize>,
+    inbound_rx: Arc<Mutex<Receiver<Inbound>>>,
+    shared: Rc<Shared>,
 }
 
 impl V8InspectorClientImpl for DevtoolsClient {
     fn run_message_loop_on_pause(&self, _ctx_group_id: i32) {
         self.paused.store(true, Ordering::Release);
         while self.paused.load(Ordering::Acquire) {
-            if let Ok(msg) = self.inbound_rx.lock().try_recv() {
-                let ptr = self.session_ptr.load(Ordering::Acquire);
-                if ptr != 0 {
-                    // SAFETY: session_ptr is published via Release from the V8 thread
-                    // and zeroed in DevtoolsServer::drop before the Box is released.
-                    // This callback also runs on the V8 thread, so there is no
-                    // concurrent access to the session.
-                    unsafe {
-                        let view = StringView::from(msg.as_bytes());
-                        (*(ptr as *const V8InspectorSession)).dispatch_protocol_message(view);
-                    }
-                }
-            } else {
-                thread::sleep(std::time::Duration::from_millis(5));
+            // Not held while handling: a command may pause again.
+            let item = self.inbound_rx.lock().try_recv();
+            match item {
+                Ok(item) => self.shared.handle(item, true),
+                Err(_) => thread::sleep(std::time::Duration::from_millis(5)),
             }
         }
+    }
+
+    fn value_subtype<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) -> Option<UniquePtr<StringBuffer>> {
+        self.shared.embedder.as_ref()?.value_subtype(scope, value)
+    }
+
+    fn description_for_value_subtype<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) -> Option<UniquePtr<StringBuffer>> {
+        self.shared
+            .embedder
+            .as_ref()?
+            .description_for_value_subtype(scope, value)
     }
 
     fn quit_message_loop_on_pause(&self) {
@@ -278,14 +431,11 @@ impl V8InspectorClientImpl for DevtoolsClient {
     }
 }
 
-// ─── DevtoolsServer ───────────────────────────────────────────────────────────
-
 pub struct DevtoolsServer {
     endpoint: DevtoolsEndpoint,
-    inbound_rx: Arc<Mutex<Receiver<String>>>,
-    session_ptr: Arc<AtomicUsize>,
+    inbound_rx: Arc<Mutex<Receiver<Inbound>>>,
+    shared: Rc<Shared>,
     outbound_tx: SyncSender<String>,
-    message_dispatcher: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     debugger_released: Arc<AtomicBool>,
     // Fields drop in order: the session must drop before its inspector.
     session: Box<V8InspectorSession>,
@@ -303,7 +453,7 @@ impl DevtoolsServer {
         isolate: &mut v8::Isolate,
         global_context: &v8::Global<v8::Context>,
         console_forwarder: Option<Arc<dyn Fn(&str) + Send + Sync>>,
-        message_dispatcher: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+        embedder: Option<Rc<dyn Embedder>>,
     ) -> Result<Self> {
         // Try the configured port first; if it is already in use (e.g. from a
         // previous run that did not shut down cleanly), scan upward for a free
@@ -318,12 +468,18 @@ impl DevtoolsServer {
         );
 
         let (outbound_tx, outbound_rx) = mpsc::sync_channel::<String>(512);
-        let (inbound_tx, inbound_rx) = mpsc::channel::<String>();
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Inbound>();
         let inbound_rx = Arc::new(Mutex::new(inbound_rx));
 
         let paused = Arc::new(AtomicBool::new(false));
         let debugger_released = Arc::new(AtomicBool::new(false));
         let session_ptr = Arc::new(AtomicUsize::new(0));
+        let shared = Rc::new(Shared {
+            session_ptr: Arc::clone(&session_ptr),
+            connection: Cell::new(0),
+            skip_all_pauses: Cell::new(false),
+            embedder,
+        });
 
         let client = V8InspectorClient::new(Box::new(DevtoolsClient {
             isolate: isolate as *mut v8::Isolate,
@@ -331,7 +487,7 @@ impl DevtoolsServer {
             paused,
             debugger_released: Arc::clone(&debugger_released),
             inbound_rx: Arc::clone(&inbound_rx),
-            session_ptr: Arc::clone(&session_ptr),
+            shared: Rc::clone(&shared),
         }));
 
         // create() only needs &mut Isolate — no active scope required.
@@ -374,9 +530,8 @@ impl DevtoolsServer {
                 frontend_url,
             },
             inbound_rx,
-            session_ptr,
+            shared,
             outbound_tx,
-            message_dispatcher,
             debugger_released,
             session,
             _inspector: inspector,
@@ -423,6 +578,13 @@ impl DevtoolsServer {
         &self.endpoint
     }
 
+    pub fn handle(&self) -> DevtoolsHandle {
+        DevtoolsHandle {
+            shared: Rc::clone(&self.shared),
+            outbound_tx: self.outbound_tx.clone(),
+        }
+    }
+
     /// Pumps CDP until a frontend attaches, then pauses; `false` on timeout.
     pub fn wait_for_debugger(&mut self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
@@ -445,23 +607,11 @@ impl DevtoolsServer {
     /// Dispatch any pending CDP messages that arrived from a connected DevTools
     /// client to V8.  Call this periodically from the V8 thread.
     pub fn pump_messages(&mut self) {
-        let ptr = self.session_ptr.load(Ordering::Acquire);
-        if ptr == 0 {
-            return;
-        }
-        while let Ok(msg) = self.inbound_rx.lock().try_recv() {
-            // First allow optional embedder-provided JS dispatcher to handle
-            // the message. If it returns `true` we skip default dispatch.
-            if let Some(dispatcher) = &self.message_dispatcher {
-                if dispatcher(&msg) {
-                    continue;
-                }
-            }
-            // SAFETY: same guarantee as in run_message_loop_on_pause.
-            unsafe {
-                let view = StringView::from(msg.as_bytes());
-                (*(ptr as *const V8InspectorSession)).dispatch_protocol_message(view);
-            }
+        loop {
+            // Not held while handling: a command may pause, and the pause loop reads the queue.
+            let item = self.inbound_rx.lock().try_recv();
+            let Ok(item) = item else { break };
+            self.shared.handle(item, false);
         }
     }
 }
@@ -469,15 +619,13 @@ impl DevtoolsServer {
 impl Drop for DevtoolsServer {
     fn drop(&mut self) {
         // Zero before field destructors free the session (LIFO field drop order).
-        self.session_ptr.store(0, Ordering::Release);
+        self.shared.session_ptr.store(0, Ordering::Release);
     }
 }
 
-// ─── Background TCP/WS server ─────────────────────────────────────────────────
-
 fn run_server(
     listener: TcpListener,
-    inbound_tx: mpsc::Sender<String>,
+    inbound_tx: mpsc::Sender<Inbound>,
     outbound_rx: Receiver<String>,
     ws_url: String,
 ) {
@@ -492,7 +640,7 @@ fn run_server(
 
 fn handle_connection(
     stream: TcpStream,
-    inbound_tx: &mpsc::Sender<String>,
+    inbound_tx: &mpsc::Sender<Inbound>,
     outbound_rx: &Receiver<String>,
     ws_url: &str,
 ) {
@@ -524,7 +672,10 @@ fn handle_connection(
     } else {
         stream.set_nonblocking(false).ok();
         if let Ok(ws) = tungstenite::accept_hdr(stream, check_handshake) {
-            handle_ws(ws, inbound_tx, outbound_rx);
+            let connection = CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = inbound_tx.send(Inbound::Opened(connection));
+            handle_ws(ws, connection, inbound_tx, outbound_rx);
+            let _ = inbound_tx.send(Inbound::Closed(connection));
         }
     }
 }
@@ -592,7 +743,8 @@ fn serve_json(mut stream: TcpStream, path: &str, ws_url: &str) {
 
 fn handle_ws(
     mut ws: tungstenite::WebSocket<TcpStream>,
-    inbound_tx: &mpsc::Sender<String>,
+    connection: u64,
+    inbound_tx: &mpsc::Sender<Inbound>,
     outbound_rx: &Receiver<String>,
 ) {
     ws.get_mut().set_nonblocking(true).ok();
@@ -601,7 +753,7 @@ fn handle_ws(
         // Receive from the DevTools client.
         match ws.read() {
             Ok(Message::Text(text)) => {
-                let _ = inbound_tx.send(text.to_string());
+                let _ = inbound_tx.send(Inbound::Message(connection, text.to_string()));
             }
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
@@ -619,8 +771,6 @@ fn handle_ws(
         thread::sleep(std::time::Duration::from_millis(1));
     }
 }
-
-// ─── CDP discovery JSON ───────────────────────────────────────────────────────
 
 fn build_version_json(ws_url: &str) -> String {
     serde_json::json!({
@@ -648,8 +798,6 @@ fn build_list_json(ws_url: &str) -> String {
     }])
     .to_string()
 }
-
-// ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

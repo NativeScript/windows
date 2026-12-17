@@ -39,7 +39,6 @@
     Object.defineProperty(g, name, { value: value, writable: false, enumerable: false, configurable: true });
   }
 
-  // ---------------------------------------------------------------------------------------------
   // inspect: depth-limited, output-capped, cycle-safe, never invokes getters (except a guarded
   // `error.stack` read and custom toString overrides).
 
@@ -311,7 +310,6 @@
     return IDENT.test(key) ? key : "'" + key + "'";
   }
 
-  // ---------------------------------------------------------------------------------------------
   // format: Node-style printf (%s %d %i %f %j %o %O %%); extra arguments are appended
   // space-separated.
 
@@ -400,7 +398,6 @@
     return str;
   }
 
-  // ---------------------------------------------------------------------------------------------
   // The builtin registry. A specifier resolves to a builtin before any file or npm lookup; each
   // module is built on first use and is a per-realm singleton.
 
@@ -452,9 +449,6 @@
   function invalidRequireId(value) {
     return new TypeErrorCtor('The "id" argument must be of type string. Received ' + describeReceived(value));
   }
-
-  // ---------------------------------------------------------------------------------------------
-  // createRequire / createPumpingRequire.
 
   var CREATE_REQUIRE_ERROR = "The argument 'filename' must be a file URL object, file URL string, or absolute path string.";
 
@@ -563,7 +557,6 @@
     return mintRequire(requireBaseFile(filenameOrURL), pumping);
   }
 
-  // ---------------------------------------------------------------------------------------------
   // require() of an ES module (`.mjs`): Node's require(esm) rule, plus the pumping variant.
 
   // The graph's namespace once it has evaluated synchronously, its evaluation promise while it
@@ -677,10 +670,6 @@
     return cjsExportsOf(result);
   }
 
-
-  // ---------------------------------------------------------------------------------------------
-  // ns:module
-
   // JSON-safe copy of a configureLoader config: undefined top-level sections are absent; any other
   // value JSON can't carry becomes null, so validation reports it instead of dropping it.
   function configJson(config) {
@@ -734,9 +723,6 @@
   // Only engines with a module loader provide the natives.
   if (typeof g.__nsModuleConfigureLoader !== 'function') { delete factories['ns:module']; }
 
-  // ---------------------------------------------------------------------------------------------
-  // ns:runtime
-
   factories['ns:runtime'] = function () {
     return freeze({
       setConfig: function setConfig(key, value) {
@@ -753,12 +739,90 @@
     });
   };
 
-  // ---------------------------------------------------------------------------------------------
-  // ns:util
-
   factories['ns:util'] = function () {
     return freeze({ inspect: inspect, format: format, TextEncoder: g.TextEncoder, TextDecoder: g.TextDecoder });
   };
+
+  // ns:inspector loads on first use, but its intrinsics are taken now, before
+  // app code could patch them.
+
+  var inspectorIntrinsics = {
+    Error: Error, Map: Map, Set: Set, String: String, TypeError: TypeError,
+    ArrayIsArray: Array.isArray,
+    JSONStringify: JSON.stringify,
+    NumberIsInteger: Number.isInteger,
+    ObjectDefineProperty: Object.defineProperty,
+    ObjectFreeze: Object.freeze,
+    PromiseResolve: Promise.resolve.bind(Promise),
+    SymbolDispose: typeof Symbol === 'function' ? Symbol.dispose : undefined
+  };
+  var inspectorMethods = {
+    ArrayPrototypeIndexOf: Array.prototype.indexOf,
+    ArrayPrototypePush: Array.prototype.push,
+    ArrayPrototypeSlice: Array.prototype.slice,
+    ArrayPrototypeSplice: Array.prototype.splice,
+    FunctionPrototypeApply: Function.prototype.apply,
+    FunctionPrototypeCall: Function.prototype.call,
+    MapPrototypeDelete: Map.prototype['delete'],
+    MapPrototypeGet: Map.prototype.get,
+    MapPrototypeSet: Map.prototype.set,
+    PromisePrototypeThen: Promise.prototype.then,
+    RegExpPrototypeTest: RegExp.prototype.test,
+    SetIteratorPrototypeNext: getProto(new Set().values()).next,
+    SetPrototypeAdd: Set.prototype.add,
+    SetPrototypeDelete: Set.prototype['delete'],
+    SetPrototypeHas: Set.prototype.has,
+    SetPrototypeValues: Set.prototype.values,
+    StringPrototypeIndexOf: String.prototype.indexOf,
+    StringPrototypeSlice: String.prototype.slice
+  };
+  var uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
+  var inspectorNative = g.__nsInspectorModule;
+  var inspectorBinding = g.__nsInspectorBinding;
+  var dateNow = Date.now;
+  var ENGINE_DOMAINS = ['Runtime', 'Debugger', 'Profiler', 'HeapProfiler', 'Console', 'Schema'];
+
+  factories['ns:inspector'] = function () {
+    var primordials = {};
+    var name;
+    for (name in inspectorIntrinsics) { primordials[name] = inspectorIntrinsics[name]; }
+    for (name in inspectorMethods) { primordials[name] = uncurryThis(inspectorMethods[name]); }
+    function none() {}
+    function unavailable() { throw new ErrorCtor('The inspector is not available'); }
+    var binding = {
+      available: false,
+      attach: unavailable,
+      passOn: none,
+      addSubtype: function () { return 0; },
+      removeSubtype: none,
+      connections: function () { return []; },
+      send: none,
+      wrapObject: unavailable,
+      unwrapObject: unavailable,
+      releaseObjectGroup: unavailable,
+      addInspectedObject: unavailable,
+      captureStackTrace: none,
+      checkDomain: function (domain) {
+        if (ENGINE_DOMAINS.indexOf(domain) !== -1) {
+          throw new ErrorCtor('The ' + domain + ' domain is implemented by the runtime');
+        }
+      },
+      monotonicTime: function () {
+        var performance = g.performance;
+        return (performance && typeof performance.now === 'function' ? performance.now() : dateNow()) / 1000;
+      },
+      wallTime: function () { return dateNow() / 1000; },
+      logError: function (text) {
+        if (g.console && typeof g.console.error === 'function') { g.console.error('ns:inspector: ' + text); }
+      }
+    };
+    var native = typeof inspectorBinding === 'function' ? inspectorBinding() : undefined;
+    for (name in native) { binding[name] = native[name]; }
+    var exports = {};
+    inspectorNative()(exports, binding, freeze(primordials));
+    return exports;
+  };
+  if (typeof inspectorNative !== 'function') { delete factories['ns:inspector']; }
 
   // ns:interop (rfcs#56): the members this runtime supports. A member a platform lacks is absent.
 
@@ -877,7 +941,6 @@
     });
   };
 
-  // ---------------------------------------------------------------------------------------------
   // node: shims, each a distinct frozen object over the ns: module it adapts.
 
   factories['node:module'] = function () {

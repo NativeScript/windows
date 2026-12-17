@@ -12,6 +12,8 @@ let mut server = DevtoolsServer::attach(
     &DevtoolsServerConfig::default(), // host: 127.0.0.1, port: 43000
     isolate,
     context,
+    console_forwarder, // Option<Arc<dyn Fn(&str)>>: console output, from the messages to the frontend
+    embedder,          // Option<Rc<dyn Embedder>>: domains V8 doesn't implement, value subtypes
 )?;
 
 println!("DevTools: {}", server.endpoint().frontend_url);
@@ -28,6 +30,8 @@ server.pump_messages(); // dispatches pending CDP messages to V8
 4. Upgrades `/devtools/page/runtime` connections to WebSocket and bridges them to V8.
 5. Implements `run_message_loop_on_pause` so breakpoints work correctly.
 6. `wait_for_debugger(timeout)` blocks until a frontend attaches, then pauses on the next statement (`--debug-brk`).
+7. Gives commands for domains V8 doesn't implement to the `Embedder` first, also while paused;
+   `handle()` lets it answer, send events and use the session.
 
 ## Connecting
 
