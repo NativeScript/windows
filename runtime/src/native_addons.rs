@@ -85,7 +85,7 @@ pub(crate) fn handle_load_native_addon(
         throw(scope, &format!("Cannot find native module: {specifier}"));
         return;
     };
-    let path = path.canonicalize().unwrap_or(path);
+    let path = crate::canonical_path(path);
     let key = path.to_string_lossy().to_lowercase();
 
     let cached = ADDONS.with(|a| {

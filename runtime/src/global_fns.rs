@@ -966,7 +966,7 @@ pub(crate) fn handle_resolve_module_path(
     };
 
     candidate = try_resolve_with_known_extensions(candidate);
-    let resolved = candidate.canonicalize().unwrap_or(candidate);
+    let resolved = crate::canonical_path(candidate);
     if let Some(value) = resolved.to_str().and_then(|p| v8::String::new(scope, p)) {
         retval.set(value.into());
     } else {
