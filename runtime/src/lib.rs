@@ -2134,6 +2134,30 @@ fn value_to_string(
     Some(value.to_rust_string_lossy(scope))
 }
 
+/// `canonicalize`, minus the verbatim `\\?\` prefix when the plain path means the same file. These
+/// paths reach JS as `__filename` / `__dirname` and module keys, and file: URIs, WinRT storage and
+/// most Win32 APIs reject the verbatim form.
+pub(crate) fn canonical_path(path: PathBuf) -> PathBuf {
+    let Ok(full) = path.canonicalize() else {
+        return path;
+    };
+    let plain = {
+        let text = full.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            Some(format!(r"\\{rest}"))
+        } else {
+            text.strip_prefix(r"\\?\")
+                .filter(|r| r.as_bytes().get(1) == Some(&b':'))
+                .map(str::to_string)
+        }
+    };
+    // Longer than MAX_PATH only works verbatim.
+    match plain {
+        Some(plain) if plain.len() < 260 => PathBuf::from(plain),
+        _ => full,
+    }
+}
+
 pub(crate) fn normalize_js_path(path: &str) -> PathBuf {
     if let Some(raw) = path.strip_prefix("file:///") {
         return PathBuf::from(raw.replace('/', "\\"));
@@ -2327,7 +2351,7 @@ fn resolve_esm_path(specifier: &str, referrer_path: Option<&str>) -> String {
 /// specifiers resolve against the app directory. Bundled output only emits relative imports,
 /// so a bare one is either an app-root path or unresolvable either way.
 fn resolve_file_specifier(specifier: &str, referrer_path: Option<&str>) -> String {
-    // A verbatim path's `?` is not a query; canonicalize below restores the prefix.
+    // A verbatim path's `?` is not a query.
     let unc;
     let specifier = if let Some(rest) = specifier.strip_prefix(r"\\?\UNC\") {
         unc = format!(r"\\{rest}");
@@ -2371,11 +2395,7 @@ fn resolve_file_specifier(specifier: &str, referrer_path: Option<&str>) -> Strin
         normalize_js_path(specifier)
     };
     let candidate = try_resolve_with_known_extensions(candidate);
-    candidate
-        .canonicalize()
-        .unwrap_or(candidate)
-        .to_string_lossy()
-        .into_owned()
+    canonical_path(candidate).to_string_lossy().into_owned()
 }
 
 /// Stateless V8 resolve-module callback used during `instantiate_module`.
@@ -2524,7 +2544,7 @@ fn registry_key_for(url: &str) -> String {
     }
     if url.starts_with("file://") {
         let p = normalize_js_path(url);
-        return p.canonicalize().unwrap_or(p).to_string_lossy().into_owned();
+        return canonical_path(p).to_string_lossy().into_owned();
     }
     url.to_string()
 }
@@ -2722,7 +2742,7 @@ pub mod esm_loader {
     /// the app root). Also roots `~/` / `/` specifiers and the remote-module gate at its directory.
     pub fn entry_key(filename: &str, app_root: &str) -> String {
         let p = super::locate_entry_module(filename, app_root);
-        let key = p.canonicalize().unwrap_or(p).to_string_lossy().into_owned();
+        let key = super::canonical_path(p).to_string_lossy().into_owned();
         if let Some(dir) = Path::new(&key).parent() {
             super::ESM_APP_DIR.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
             crate::esm_http::init_security_from_app_dir(dir);
@@ -9064,7 +9084,7 @@ impl Runtime {
 
         let resolved_path = {
             let p = locate_entry_module(filename, &self.app_root);
-            p.canonicalize().unwrap_or(p).to_string_lossy().into_owned()
+            canonical_path(p).to_string_lossy().into_owned()
         };
         if let Some(dir) = Path::new(&resolved_path).parent() {
             ESM_APP_DIR.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
