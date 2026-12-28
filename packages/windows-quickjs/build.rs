@@ -35,7 +35,7 @@ fn main() {
 
     build.compile("quickjs_ng");
     println!("cargo:rerun-if-changed=csrc/qjs_smoke.c");
-    println!("cargo:rerun-if-changed=vendor/quickjs-ng/quickjs.c");
+    println!("cargo:rerun-if-changed=vendor/quickjs-ng-ns");
 
     // Optional: the napi-android node_api shim over quickjs-ng (quickjs-api.c = the napi_*
     // provider, jsr.cpp = the C++ runtime helper). Gated behind the `napi_shim` feature.
