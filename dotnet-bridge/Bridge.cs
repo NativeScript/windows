@@ -21,11 +21,6 @@ public static partial class Bridge
     internal static readonly ConcurrentDictionary<int, object?> s_handles = new();
     internal static int s_nextHandle;
 
-    // Cached WinUI3 UI-thread DispatcherQueue. Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
-    // returns null off the UI thread, so we capture the queue the first time we run on a thread that owns
-    // one (the UI thread during init/dispatch) and reuse it to marshal back from background threads.
-    private static object? s_uiDispatcherQueue;
-
     // Function pointer registered by the Rust runtime so managed delegates can
     // call back into V8 without a JSON round-trip.
     internal static unsafe delegate* unmanaged[Cdecl]<int, byte*, int, byte**, int*, void>
@@ -63,6 +58,7 @@ public static partial class Bridge
         s_nativePtrs.Clear();
         s_nativePtrsReverse.Clear();
         s_nextHandle = 0;
+        // s_uiDispatcherQueue is process-wide and intentionally preserved across cache clears.
     }
 
     // Optional mapping from exported handle id -> native IUnknown pointer (IntPtr)
@@ -238,231 +234,8 @@ public static partial class Bridge
         {
             s_assemblySearchDirs = Array.Empty<string>();
         }
-    }
 
-    // Runs `action` via the WinUI3 (Windows App SDK) DispatcherQueue when this is a WinUI3 app.
-    // Returns true if it handled the call — either by running inline (already on the UI thread) or by
-    // enqueuing to the UI thread's queue from a background thread and waiting. Returns false when no
-    // DispatcherQueue type exists (classic UWP/WPF app) so the caller can try its other dispatchers.
-    // A single probed path keeps one bridge binary working for both classic UWP and WinUI3 — there is
-    // no separate method or "is this WinUI3?" flag; whichever dispatcher is actually present wins.
-    private static bool TryDispatcherQueueInvoke(Action action)
-    {
-        try
-        {
-            Type? dqType = null;
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                dqType = asm.GetType("Microsoft.UI.Dispatching.DispatcherQueue");
-                if (dqType != null) break;
-            }
-            if (dqType == null) return false; // not a WinUI3 app
-
-            // Capture the UI queue whenever we're on a thread that owns one (the UI thread).
-            var current = dqType.GetMethod("GetForCurrentThread", BindingFlags.Public | BindingFlags.Static)?.Invoke(null, null);
-            if (current != null) s_uiDispatcherQueue = current;
-
-            var queue = current ?? s_uiDispatcherQueue;
-            if (queue == null) return false; // WinUI3 present, but the UI queue hasn't been seen yet
-
-            // On the UI thread → run inline.
-            if (queue.GetType().GetProperty("HasThreadAccess")?.GetValue(queue) is true)
-            {
-                action();
-                return true;
-            }
-
-            // Background thread → enqueue onto the UI queue and block until it runs.
-            var tryEnqueue = queue.GetType().GetMethods()
-                .FirstOrDefault(m => m.Name == "TryEnqueue" && m.GetParameters().Length == 1);
-            if (tryEnqueue == null) return false;
-            var handlerType = tryEnqueue.GetParameters()[0].ParameterType; // DispatcherQueueHandler
-            using var mre = new ManualResetEventSlim(false);
-            var wrapped = new Action(() => { try { action(); } finally { mre.Set(); } });
-            var del = Delegate.CreateDelegate(handlerType, wrapped.Target, wrapped.Method);
-            if (tryEnqueue.Invoke(queue, new object[] { del }) is false) return false;
-            mre.Wait();
-            return true;
-        }
-        catch { return false; }
-    }
-
-    public static object? RunOnUIThread(int callbackId)
-    {
-        var action = new Action(() =>
-        {
-            unsafe
-            {
-                if (s_jsInvoker == null) return;
-                byte* respPtr = null;
-                int respLen = 0;
-                s_jsInvoker(callbackId, null, 0, &respPtr, &respLen);
-                if (respPtr != null && respLen > 0) Marshal.FreeHGlobal((IntPtr)respPtr);
-            }
-        });
-
-        try
-        {
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                var coreAppType = asm.GetType("Windows.ApplicationModel.Core.CoreApplication");
-                if (coreAppType == null) continue;
-                var mainViewProp = coreAppType.GetProperty("MainView", BindingFlags.Public | BindingFlags.Static);
-                var mainView = mainViewProp?.GetValue(null);
-                if (mainView == null) continue;
-                var dispatcherProp = mainView.GetType().GetProperty("Dispatcher", BindingFlags.Public | BindingFlags.Instance);
-                var dispatcher = dispatcherProp?.GetValue(mainView);
-                if (dispatcher == null) continue;
-
-                var hasAccessProp = dispatcher.GetType().GetProperty("HasThreadAccess", BindingFlags.Public | BindingFlags.Instance);
-                if (hasAccessProp?.GetValue(dispatcher) is true)
-                {
-                    action();
-                    return null;
-                }
-
-                foreach (var m in dispatcher.GetType().GetMethods().Where(m => m.Name == "RunAsync"))
-                {
-                    var parameters = m.GetParameters();
-                    if (parameters.Length != 2) continue;
-                    var enumType = parameters[0].ParameterType;
-                    object priority = enumType.IsEnum ? Enum.ToObject(enumType, 0) : Activator.CreateInstance(enumType)!;
-                    var handlerType = parameters[1].ParameterType;
-                    var mre = new ManualResetEventSlim(false);
-                    var wrapped = new Action(() => { try { action(); } finally { mre.Set(); } });
-                    try
-                    {
-                        var d = Delegate.CreateDelegate(handlerType, wrapped.Target, wrapped.Method);
-                        m.Invoke(dispatcher, new object[] { priority, d });
-                        mre.Wait();
-                        return null;
-                    }
-                    catch { }
-                }
-                break;
-            }
-        }
-        catch { }
-
-        try { if (TryDispatcherQueueInvoke(action)) return null; } catch { }
-
-        try
-        {
-            var wpfDispatcherType = AppDomain.CurrentDomain.GetAssemblies()
-                .Select(a => a.GetType("System.Windows.Threading.Dispatcher"))
-                .FirstOrDefault(t => t != null);
-            if (wpfDispatcherType != null)
-            {
-                var currentDispatcherProp = wpfDispatcherType.GetProperty("CurrentDispatcher", BindingFlags.Public | BindingFlags.Static);
-                var dispatcher = currentDispatcherProp?.GetValue(null);
-                if (dispatcher != null)
-                {
-                    var checkAccess = dispatcher.GetType().GetMethod("CheckAccess");
-                    if (checkAccess?.Invoke(dispatcher, null) is true)
-                    {
-                        action();
-                        return null;
-                    }
-                    var beginInvoke = dispatcher.GetType().GetMethod("BeginInvoke", new[] { typeof(Action) })
-                        ?? dispatcher.GetType().GetMethods().FirstOrDefault(m => m.Name == "BeginInvoke" && m.GetParameters().Length == 1);
-                    if (beginInvoke != null)
-                    {
-                        var mre = new ManualResetEventSlim(false);
-                        beginInvoke.Invoke(dispatcher, new object[] { new Action(() => { try { action(); } finally { mre.Set(); } }) });
-                        mre.Wait();
-                        return null;
-                    }
-                }
-            }
-        }
-        catch { }
-
-        action();
-        return null;
-    }
-
-    public static object? InvokeOnUIThread(Func<object?> callback)
-    {
-        var mre = new ManualResetEventSlim(false);
-        object? result = null;
-        var wrapped = new Action(() => { try { result = callback(); } finally { mre.Set(); } });
-
-        try
-        {
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                var coreAppType = asm.GetType("Windows.ApplicationModel.Core.CoreApplication");
-                if (coreAppType == null) continue;
-                var mainViewProp = coreAppType.GetProperty("MainView", BindingFlags.Public | BindingFlags.Static);
-                var mainView = mainViewProp?.GetValue(null);
-                if (mainView == null) continue;
-                var dispatcherProp = mainView.GetType().GetProperty("Dispatcher", BindingFlags.Public | BindingFlags.Instance);
-                var dispatcher = dispatcherProp?.GetValue(mainView);
-                if (dispatcher == null) continue;
-
-                var hasAccessProp = dispatcher.GetType().GetProperty("HasThreadAccess", BindingFlags.Public | BindingFlags.Instance);
-                if (hasAccessProp?.GetValue(dispatcher) is true)
-                {
-                    wrapped();
-                    return result;
-                }
-
-                foreach (var m in dispatcher.GetType().GetMethods().Where(m => m.Name == "RunAsync"))
-                {
-                    var parameters = m.GetParameters();
-                    if (parameters.Length != 2) continue;
-                    var enumType = parameters[0].ParameterType;
-                    object priority = enumType.IsEnum ? Enum.ToObject(enumType, 0) : Activator.CreateInstance(enumType)!;
-                    var handlerType = parameters[1].ParameterType;
-                    try
-                    {
-                        var d = Delegate.CreateDelegate(handlerType, wrapped.Target, wrapped.Method);
-                        m.Invoke(dispatcher, new object[] { priority, d });
-                        mre.Wait();
-                        return result;
-                    }
-                    catch { }
-                }
-                break;
-            }
-        }
-        catch { }
-
-        try { if (TryDispatcherQueueInvoke(wrapped)) return result; } catch { }
-
-        try
-        {
-            var wpfDispatcherType = AppDomain.CurrentDomain.GetAssemblies()
-                .Select(a => a.GetType("System.Windows.Threading.Dispatcher"))
-                .FirstOrDefault(t => t != null);
-            if (wpfDispatcherType != null)
-            {
-                var currentDispatcherProp = wpfDispatcherType.GetProperty("CurrentDispatcher", BindingFlags.Public | BindingFlags.Static);
-                var dispatcher = currentDispatcherProp?.GetValue(null);
-                if (dispatcher != null)
-                {
-                    var checkAccess = dispatcher.GetType().GetMethod("CheckAccess");
-                    if (checkAccess?.Invoke(dispatcher, null) is true)
-                    {
-                        wrapped();
-                        return result;
-                    }
-                    var beginInvoke = dispatcher.GetType().GetMethod("BeginInvoke", new[] { typeof(Action) })
-                        ?? dispatcher.GetType().GetMethods().FirstOrDefault(m => m.Name == "BeginInvoke" && m.GetParameters().Length == 1);
-                    if (beginInvoke != null)
-                    {
-                        var mre2 = new ManualResetEventSlim(false);
-                        beginInvoke.Invoke(dispatcher, new object[] { new Action(() => { try { wrapped(); } finally { mre2.Set(); } }) });
-                        mre2.Wait();
-                        return result;
-                    }
-                }
-            }
-        }
-        catch { }
-
-        wrapped();
-        return result;
+        TryCaptureUIDispatcherQueue();
     }
 
     private static bool RequiresUiThread(Type t)
@@ -536,6 +309,7 @@ public static partial class Bridge
         delegate* unmanaged[Cdecl]<int, byte*, int, byte**, int*, void> callback)
     {
         s_jsInvoker = callback;
+        TryCaptureUIDispatcherQueue();
         return 0;
     }
 
