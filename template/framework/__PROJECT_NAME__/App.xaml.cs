@@ -163,7 +163,15 @@ namespace __PROJECT_NAME__
 
             if (pendingError.HasValue && Volatile.Read(ref _shutdownRequested) == 0)
             {
-                _ = CrashDiagnostics.ShowCrashDialogAsync(pendingError.Value.Heading, pendingError.Value.Report);
+                var (heading, report) = pendingError.Value;
+                // Defer until App() finishes assigning CurrentWindow so the debug dialog has a valid owner HWND.
+                _dispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (Volatile.Read(ref _shutdownRequested) == 0)
+                    {
+                        _ = CrashDiagnostics.ShowCrashDialogAsync(heading, report);
+                    }
+                });
             }
         }
 

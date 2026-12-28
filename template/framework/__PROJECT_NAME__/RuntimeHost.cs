@@ -378,8 +378,17 @@ namespace __PROJECT_NAME__
         private static string MarkerPath(string name) =>
             Path.Combine(LocalFolderPath, name);
 
-        private static bool ConsumeMarker(string name) =>
-            TryConsumeMarker(name) == MarkerConsumeResult.Consumed;
+        private static bool ConsumeMarker(string name)
+        {
+            for (int attempt = 0; attempt <= MaxLiveSyncRetries; attempt++)
+            {
+                var result = TryConsumeMarker(name);
+                if (result == MarkerConsumeResult.Consumed) return true;
+                if (result == MarkerConsumeResult.Missing) return false;
+                if (attempt < MaxLiveSyncRetries) Thread.Sleep(LiveSyncRetryDelayMs);
+            }
+            return false;
+        }
 
         private static MarkerConsumeResult TryConsumeMarker(string name)
         {
