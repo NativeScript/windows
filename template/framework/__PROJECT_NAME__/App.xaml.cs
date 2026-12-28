@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using Windows.ApplicationModel;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -48,14 +49,15 @@ namespace __PROJECT_NAME__
             _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
             UseFullPriPathWhenUnpackaged();
 			this.InitializeComponent();
+            CrashDiagnostics.InstallGlobalHandlers();
+            this.UnhandledException += OnUnhandledException;
+            // Publish before creating CurrentWindow because WinUI can trigger OnLaunched synchronously.
+            _instance = this;
 			CurrentWindow ??= new Window();
 
-            CrashDiagnostics.InstallGlobalHandlers();
-            CurrentWindow.Closed += OnWindowClosed;
+            CurrentWindow.AppWindow.Destroying += OnWindowDestroying;
             CurrentWindow.Activated += OnWindowActivated;
             CurrentWindow.VisibilityChanged += OnWindowVisibilityChanged;
-            this.UnhandledException += OnUnhandledException;
-            _instance = this;
         }
 
         /// Unpackaged, XAML's default ResourceManager has Windows App SDK 1.6's MRM build the
@@ -186,13 +188,8 @@ namespace __PROJECT_NAME__
             _dispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Normal, BeginShutdownOnUIThread);
         }
 
-        private void OnWindowClosed(object sender, WindowEventArgs e)
+        private void OnWindowDestroying(AppWindow sender, object args)
         {
-            if (e.Handled)
-            {
-                return;
-            }
-
             RequestShutdown();
         }
 
@@ -210,7 +207,7 @@ namespace __PROJECT_NAME__
             {
                 try
                 {
-                    window.Closed -= OnWindowClosed;
+                    window.AppWindow.Destroying -= OnWindowDestroying;
                     window.Activated -= OnWindowActivated;
                     window.VisibilityChanged -= OnWindowVisibilityChanged;
                 }
