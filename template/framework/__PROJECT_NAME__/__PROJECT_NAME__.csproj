@@ -195,7 +195,7 @@
     Copies the published bridge files to the output directory AFTER PublishDotNetBridge
     runs, avoiding the MSBuild evaluation-order problem where Condition="Exists(...)"
     on a static Content item is checked before the publish target creates the directory.
-    Must land at dotnet-bridge\publish\ relative to the EXE so the Rust runtime can
+    Must land at dotnet-bridge\ relative to the EXE so the Rust runtime can
     locate DotNetBridge.dll via AppContext.BaseDirectory.
   -->
   <Target Name="CopyDotNetBridge"
@@ -205,10 +205,10 @@
     <ItemGroup>
       <_DotNetBridgeFiles Include="$(NSWindowsRoot)\dotnet-bridge\publish\**\*" />
     </ItemGroup>
-      <Copy SourceFiles="@(_DotNetBridgeFiles)"
-    DestinationFiles="@(_DotNetBridgeFiles->'$(OutDir)dotnet-bridge\%(RecursiveDir)%(Filename)%(Extension)')"
-        SkipUnchangedFiles="true" />
-    </Target>
+    <Copy SourceFiles="@(_DotNetBridgeFiles)"
+          DestinationFiles="@(_DotNetBridgeFiles->'$(OutDir)dotnet-bridge\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
 
   <!-- A filter the app dropped must not stay in force from an earlier build's copy. -->
   <Target Name="RemoveStaleMetadataFilter" BeforeTargets="CopyFilesToOutputDirectory">
@@ -216,28 +216,70 @@
     <Delete Files="$(OutDir)blacklist.mdg" Condition="!Exists('$(NSWindowsRoot)\blacklist.mdg')" />
   </Target>
 
-    <!-- Run dotnet-tool to auto-detect .NET usage and publish/copy DotNetBridge. Prefer the pre-built
-         binary shipped in the npm package; fall back to cargo run for dev. JS subclasses of .NET and
-         WinRT classes need no generated code: the bridge creates their managed types at runtime. -->
-    <Target Name="RunDotNetTool" BeforeTargets="CoreCompile">
-      <Exec Command="&quot;$(DotNetToolExe)&quot; --app-root &quot;$(MSBuildProjectDirectory)&quot; --dir App"
-        Condition="'$(DotNetToolExe)' != ''" />
-      <Exec WorkingDirectory="$(WindowsRuntimeRepoRoot)"
-        Command="cargo run --quiet --manifest-path &quot;$(WindowsRuntimeRepoRoot)\Cargo.toml&quot; -p dotnet-tool -- --app-root &quot;$(MSBuildProjectDirectory)&quot; --dir App"
-        Condition="'$(DotNetToolExe)' == '' and Exists('$(WindowsRuntimeRepoRoot)\Cargo.toml')" />
-    </Target>
+  <!-- Run dotnet-tool only when SBG_OUTPUT_DIR is explicitly requested (JS subclasses of .NET and
+       WinRT classes need no generated code, and PublishDotNetBridge already stages DotNetBridge.dll).
+       Populates inputs dynamically so SBG_OUTPUT_DIR set in App_Resources\Windows\app.csproj works,
+       and invalidates on changed JS/filter files, changed SBG_OUTPUT_DIR, or deleted sbg_metadata.json. -->
+  <Target Name="_NSPrepareDotNetToolInputs"
+          Condition="'$(SBG_OUTPUT_DIR)' != '' and ('$(DotNetToolExe)' != '' or Exists('$(WindowsRuntimeRepoRoot)\Cargo.toml'))">
+    <PropertyGroup>
+      <_NSDotNetToolStamp>$(IntermediateOutputPath)dotnet-tool.stamp</_NSDotNetToolStamp>
+      <_NSDotNetToolInputsCache>$(IntermediateOutputPath)dotnet-tool.inputs.cache</_NSDotNetToolInputsCache>
+      <_NSDotNetToolMetadataFile>$([MSBuild]::EnsureTrailingSlash('$(SBG_OUTPUT_DIR)'))sbg_metadata.json</_NSDotNetToolMetadataFile>
+    </PropertyGroup>
+    <ItemGroup>
+      <_NSDotNetToolInputs Include="app\**\*.js;app\**\*.mjs;app\**\*.cjs" Condition="Exists('app')" />
+      <_NSDotNetToolInputs Include="$(NSWindowsRoot)\whitelist.mdg" Condition="Exists('$(NSWindowsRoot)\whitelist.mdg')" />
+      <_NSDotNetToolInputs Include="$(NSWindowsRoot)\blacklist.mdg" Condition="Exists('$(NSWindowsRoot)\blacklist.mdg')" />
+      <_NSDotNetToolCacheLines Include="$(SBG_OUTPUT_DIR)" />
+      <_NSDotNetToolCacheLines Include="@(_NSDotNetToolInputs)" />
+    </ItemGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <WriteLinesToFile File="$(_NSDotNetToolInputsCache)"
+                      Lines="@(_NSDotNetToolCacheLines)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+    <ReadLinesFromFile File="$(_NSDotNetToolStamp)" Condition="Exists('$(_NSDotNetToolStamp)')">
+      <Output TaskParameter="Lines" PropertyName="_NSLastSbgHasMetadata" />
+    </ReadLinesFromFile>
+    <Delete Files="$(_NSDotNetToolStamp)"
+            Condition="'$(_NSLastSbgHasMetadata)' == 'true' and !Exists('$(_NSDotNetToolMetadataFile)')" />
+    <ItemGroup>
+      <FileWrites Include="$(_NSDotNetToolStamp);$(_NSDotNetToolInputsCache)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="RunDotNetTool"
+          BeforeTargets="CoreCompile"
+          DependsOnTargets="_NSPrepareDotNetToolInputs"
+          Inputs="@(_NSDotNetToolInputs);$(_NSDotNetToolInputsCache)"
+          Outputs="$(_NSDotNetToolStamp)"
+          Condition="'$(SBG_OUTPUT_DIR)' != '' and ('$(DotNetToolExe)' != '' or Exists('$(WindowsRuntimeRepoRoot)\Cargo.toml'))">
+    <Exec Command="&quot;$(DotNetToolExe)&quot; --app-root &quot;$(MSBuildProjectDirectory)&quot; --dir app --sbg-output &quot;$(SBG_OUTPUT_DIR)&quot;"
+          Condition="'$(DotNetToolExe)' != ''" />
+    <Exec WorkingDirectory="$(WindowsRuntimeRepoRoot)"
+          Command="cargo run --quiet --manifest-path &quot;$(WindowsRuntimeRepoRoot)\Cargo.toml&quot; -p dotnet-tool -- --app-root &quot;$(MSBuildProjectDirectory)&quot; --dir app --sbg-output &quot;$(SBG_OUTPUT_DIR)&quot;"
+          Condition="'$(DotNetToolExe)' == '' and Exists('$(WindowsRuntimeRepoRoot)\Cargo.toml')" />
+    <PropertyGroup>
+      <_NSSbgHasMetadata>false</_NSSbgHasMetadata>
+      <_NSSbgHasMetadata Condition="Exists('$(_NSDotNetToolMetadataFile)')">true</_NSSbgHasMetadata>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_NSDotNetToolStamp)"
+                      Lines="$(_NSSbgHasMetadata)"
+                      Overwrite="true" />
+  </Target>
 
   <!-- Ensure bridge files are included in the final `dotnet publish` output. -->
   <Target Name="CopyDotNetBridgeToPublishDir"
           AfterTargets="Publish"
           Condition="Exists('$(NSWindowsRoot)\dotnet-bridge\publish')">
-      <ItemGroup>
-        <_DotNetBridgePublishFiles Include="$(NSWindowsRoot)\dotnet-bridge\publish\**\*" />
-      </ItemGroup>
-      <Copy SourceFiles="@(_DotNetBridgePublishFiles)"
-            DestinationFiles="@(_DotNetBridgePublishFiles->'$(PublishDir)dotnet-bridge\%(RecursiveDir)%(Filename)%(Extension)')"
-            SkipUnchangedFiles="true" />
-    </Target>
+    <ItemGroup>
+      <_DotNetBridgePublishFiles Include="$(NSWindowsRoot)\dotnet-bridge\publish\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_DotNetBridgePublishFiles)"
+          DestinationFiles="@(_DotNetBridgePublishFiles->'$(PublishDir)dotnet-bridge\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
 
   <!-- Inject the bridge publish files as Content before Publish so `dotnet publish` includes them automatically -->
   <Target Name="AddDotNetBridgeContent" BeforeTargets="Publish" Condition="Exists('$(NSWindowsRoot)\dotnet-bridge\publish')">
@@ -248,20 +290,6 @@
       </Content>
     </ItemGroup>
   </Target>
-
-    <!--
-      Wait for the `dotnet-tool` sentinel marker so Build/Publish don't race with
-      the external tool that publishes/copies DotNetBridge into the repo.
-      This polls for `dotnet-bridge/publish/.dotnet_tool_done` with a short timeout.
-    -->
-    <Target Name="WaitForDotNetToolDone" BeforeTargets="Build;Publish" Condition="Exists('$(NSWindowsRoot)\dotnet-bridge')">
-      <PropertyGroup>
-        <DotNetToolMarker>$(NSWindowsRoot)\dotnet-bridge\publish\.dotnet_tool_done</DotNetToolMarker>
-        <DotNetWaitTimeout>30</DotNetWaitTimeout>
-      </PropertyGroup>
-      <Message Text="[NativeScript] Waiting for dotnet-tool marker at $(DotNetToolMarker) (timeout $(DotNetWaitTimeout)s)..." Importance="low" />
-      <Exec Command="powershell -NoProfile -Command &quot;$t=0; while(-not(Test-Path '$(DotNetToolMarker)') -and $t -lt $(DotNetWaitTimeout)) { Start-Sleep -Seconds 1; $t++; }; if(-not(Test-Path '$(DotNetToolMarker)')) { Write-Error 'dotnet-tool marker not found after timeout'; exit 1 };&quot;" />
-    </Target>
 
   <!-- Allow project-level Windows overrides: place App_Resources\Windows\app.csproj to extend/override generated settings -->
   <Import Project="App_Resources\Windows\app.csproj" Condition="Exists('App_Resources\Windows\app.csproj')" />
