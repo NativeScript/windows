@@ -49028,6 +49028,10 @@ static uint32_t map_hash_key(JSContext *ctx, JSValueConst key)
     hash_float64:
         u.d = d;
         h = (u.u32[0] ^ u.u32[1]) * 3163;
+        /* NativeScript: buckets use the low bits, which are equal for small integers */
+        h ^= h >> 16;
+        h *= 0x85ebca6b;
+        h ^= h >> 13;
         return h ^= JS_TAG_FLOAT64;
     default:
         h = 0;
