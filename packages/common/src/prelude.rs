@@ -152,6 +152,11 @@ pub const PRELUDE: &str = concat!(r#"
     if (op == null || (typeof op !== 'object' && typeof op !== 'function')) {
       return Promise.resolve(op);
     }
+    if (typeof op.__handle === 'number' && op.__isTask === true
+        && g.NSWinRT && g.NSWinRT.dotnet
+        && typeof g.NSWinRT.dotnet.taskToPromise === 'function') {
+      return g.NSWinRT.dotnet.taskToPromise(op);
+    }
     if (typeof op.then === 'function' && !('Completed' in op)) { return op; }
 
     var S = statusEnum();

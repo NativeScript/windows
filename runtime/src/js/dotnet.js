@@ -192,6 +192,7 @@
 
     function _releaseEntry(entry) {
         if (_proxyByHandle.get(entry.handle) === entry) _proxyByHandle.delete(entry.handle);
+        _rawTaskPromises.delete(entry.handle);
         var seen = entry.seen;
         if (seen === 0) return;
         entry.seen = 0;
@@ -413,6 +414,38 @@
         return fn;
     }
 
+    // Per-Task proxy Promise state (WeakMap avoids per-object closures on non-Task proxies and
+    // prevents external proxies from spoofing an internal property/symbol).
+    var _taskStates = new WeakMap();
+    // Bounded fallback memoization for raw { __handle, __isTask: true } objects with no live proxy.
+    var _rawTaskPromises = new Map();
+
+    function _liveProxy(handle) {
+        var entry = _proxyByHandle.get(handle);
+        return entry && entry.ref ? entry.ref.deref() : undefined;
+    }
+
+    function _ensureTaskPromise(state) {
+        if (state.promise !== null) return state.promise;
+        var resolveFn, rejectFn;
+        var promise = new Promise(function (resolve, reject) {
+            resolveFn = resolve;
+            rejectFn = reject;
+        });
+        // Assign before invoking __nsDotNetAwaitTask so synchronous re-entry reuses the same Promise.
+        state.promise = promise;
+        try {
+            globalThis.__nsDotNetAwaitTask(
+                state.handle,
+                function (value) { resolveFn(_wrap(value)); },
+                function (error) { rejectFn(_errorFromException(error)); }
+            );
+        } catch (e) {
+            rejectFn(_dotnetError(e));
+        }
+        return promise;
+    }
+
     // Makes sw.Stop() and sw.Elapsed both work naturally.
     // The proxy is registered with _dotNetFinalizers so the CLR reference
     // is released automatically when JS GC collects the proxy.
@@ -449,13 +482,20 @@
                 if (prop === 'toString') return function () {
                     return String(_invoke({ handle: handle, method: 'ToString', args: [] }));
                 };
-                // A Task/ValueTask (awaitable) result is thenable, so `await obj.SomethingAsync()` works;
-                // any other .NET object must not look like a promise.
-                if (prop === 'then') {
+                // A Task/ValueTask (awaitable) result exposes .then/.catch/.finally backed by a single
+                // lazily created Promise; any other .NET object must not look like a thenable.
+                if (prop === 'then' || (isTask === true && (prop === 'catch' || prop === 'finally'))) {
+                    if (prop !== 'then' && Object.prototype.hasOwnProperty.call(target, prop)) return target[prop];
                     if (isTask !== true) return undefined;
-                    return function (onFulfilled, onRejected) {
-                        return globalThis.NSWinRT.dotnet.taskToPromise({ __handle: handle, __isTask: true }).then(onFulfilled, onRejected);
-                    };
+                    var state = _taskStates.get(proxy);
+                    if (!state || (state.promise === null && typeof globalThis.__nsDotNetAwaitTask !== 'function')) {
+                        return undefined;
+                    }
+                    if (methods === null) methods = Object.create(null);
+                    return methods[prop] || (methods[prop] = function () {
+                        var p = _ensureTaskPromise(state);
+                        return p[prop].apply(p, arguments);
+                    });
                 }
                 if (Object.prototype.hasOwnProperty.call(target, prop)) return target[prop];
                 // Re-read info in case it was populated after construction.
@@ -516,6 +556,15 @@
                 return true;
             },
         });
+        if (isTask === true) {
+            var existingRaw = _rawTaskPromises.get(handle);
+            if (existingRaw) {
+                _rawTaskPromises.delete(handle);
+                _taskStates.set(proxy, existingRaw);
+            } else {
+                _taskStates.set(proxy, { handle: handle, promise: null });
+            }
+        }
         return proxy;
     }
 
@@ -1351,11 +1400,21 @@
     // For WinRT delegate types use NSWinRT.asDelegate instead.
     if (typeof globalThis.__nsDotNetAwaitTask === 'function') {
         globalThis.NSWinRT.dotnet.taskToPromise = function (obj) {
-            var h = obj && typeof obj.__handle === 'number' && obj.__isTask === true ? obj.__handle : -1;
+            if (!obj || typeof obj !== 'object') return Promise.resolve(obj);
+            var state = _taskStates.get(obj);
+            if (state) return _ensureTaskPromise(state);
+            var h = typeof obj.__handle === 'number' && obj.__isTask === true ? obj.__handle : -1;
             if (h < 0) return Promise.resolve(obj);
-            return new Promise(function (resolve, reject) {
-                globalThis.__nsDotNetAwaitTask(h, function (value) { resolve(_wrap(value)); }, function (error) { reject(_errorFromException(error)); });
-            });
+            var existing = _liveProxy(h);
+            var existingState = existing && _taskStates.get(existing);
+            if (existingState) return _ensureTaskPromise(existingState);
+            var rawState = _rawTaskPromises.get(h);
+            if (!rawState) {
+                if (_rawTaskPromises.size >= 256) _rawTaskPromises.clear();
+                rawState = { handle: h, promise: null };
+                _rawTaskPromises.set(h, rawState);
+            }
+            return _ensureTaskPromise(rawState);
         };
     }
 

@@ -88,9 +88,48 @@ describe("C# sources in App_Resources", () => {
 
 	it("converts a Task to a promise with taskToPromise", async () => {
 		const task = TestFixtures.Basics.Callbacks.AddLaterAsync(1, 2, 10);
-		expect(await NSWinRT.dotnet.taskToPromise(task)).toBe(3);
+		const p1 = NSWinRT.dotnet.taskToPromise(task);
+		const p2 = NSWinRT.dotnet.taskToPromise(task);
+		expect(p1).toBe(p2);
+		expect(NSWinRT.toPromise(task)).toBe(p1);
+		expect(await p1).toBe(3);
 		// The same Task can be awaited again.
 		expect(await task).toBe(3);
+	});
+
+	it("supports .catch(), .finally(), and Promise.resolve() on resolved and faulted Tasks", async () => {
+		let resolvedFinallyCount = 0;
+		const okTask = TestFixtures.Basics.Callbacks.AddLaterAsync(10, 5, 10);
+		expect(typeof okTask.catch).toBe("function");
+		expect(typeof okTask.finally).toBe("function");
+		const okValue = await okTask
+			.catch(() => -1)
+			.finally(() => {
+				resolvedFinallyCount++;
+			});
+		expect(okValue).toBe(15);
+		expect(resolvedFinallyCount).toBe(1);
+		expect(await Promise.resolve(okTask)).toBe(15);
+
+		let caughtMessage = "";
+		const recovered = await TestFixtures.Basics.Callbacks.FailLaterAsync("catch-me", 10).catch((e) => {
+			caughtMessage = String(e && (e.message || e));
+			return "recovered";
+		});
+		expect(caughtMessage).toContain("catch-me");
+		expect(recovered).toBe("recovered");
+
+		let faultedFinallyCount = 0;
+		let rethrown = null;
+		try {
+			await TestFixtures.Basics.Callbacks.FailLaterAsync("finally-me", 10).finally(() => {
+				faultedFinallyCount++;
+			});
+		} catch (e) {
+			rethrown = e;
+		}
+		expect(faultedFinallyCount).toBe(1);
+		expect(String(rethrown && (rethrown.message || rethrown))).toContain("finally-me");
 	});
 
 	it("does not block the UI thread while a Task runs", async () => {

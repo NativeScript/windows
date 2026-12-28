@@ -1431,10 +1431,9 @@ const HELPER_SOURCE: &str = concat!(r#"
                 }
 
                 if (op && typeof op.__handle === 'number' && op.__isTask === true
-                    && typeof globalThis.__nsDotNetAwaitTask === 'function') {
-                    return new Promise(function (resolve, reject) {
-                        globalThis.__nsDotNetAwaitTask(op.__handle, resolve, reject);
-                    });
+                    && globalThis.NSWinRT && globalThis.NSWinRT.dotnet
+                    && typeof globalThis.NSWinRT.dotnet.taskToPromise === 'function') {
+                    return globalThis.NSWinRT.dotnet.taskToPromise(op);
                 }
 
                 if (typeof op.then === 'function' && !('Completed' in op)) {
