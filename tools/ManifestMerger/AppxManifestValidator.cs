@@ -17,7 +17,7 @@ namespace NativeScript.Windows.ManifestMerger
                 throw new ArgumentException("Manifest path is required.", nameof(manifestPath));
             }
 
-            return Validate(XDocument.Load(manifestPath), options);
+            return Validate(ManifestXmlFile.Load(manifestPath, LoadOptions.None).Document, options);
         }
 
         public IReadOnlyList<ManifestMergeDiagnostic> Validate(XDocument manifest, ManifestMergeOptions? options = null)

@@ -7,6 +7,7 @@ namespace NativeScript.Windows.ManifestMerger
     public enum ManifestMergeStatus
     {
         Merged,
+        Unchanged,
         SourceMissing,
         TargetMissing,
         SameFile,
@@ -92,6 +93,11 @@ namespace NativeScript.Windows.ManifestMerger
 
         public bool HasChanges => changes.Any(change => change.Kind != ManifestChangeKind.SkipEquivalent);
 
+        public bool HasMutations => changes.Any(change =>
+            change.Kind == ManifestChangeKind.AddElement ||
+            change.Kind == ManifestChangeKind.AddAttribute ||
+            change.Kind == ManifestChangeKind.ReplaceAttribute);
+
         public bool HasErrors => diagnostics.Any(diagnostic => diagnostic.Severity == ManifestDiagnosticSeverity.Error);
 
         internal void AddChange(ManifestChangeKind kind, string path, string message)
@@ -125,5 +131,62 @@ namespace NativeScript.Windows.ManifestMerger
         public IReadOnlyList<ManifestMergeChange> Changes => Plan.Changes;
 
         public bool WroteTarget => Status == ManifestMergeStatus.Merged;
+    }
+
+    public enum ManifestOverrideStatus
+    {
+        Updated,
+        Unchanged,
+        TargetMissing
+    }
+
+    public sealed class ManifestOverrideOptions
+    {
+        public string? AppDisplayName { get; set; }
+
+        public string? AppDescription { get; set; }
+
+        public string? Square150x150Logo { get; set; }
+
+        public string? Square44x44Logo { get; set; }
+
+        public string? Wide310x150Logo { get; set; }
+
+        public string? StoreLogo { get; set; }
+
+        public string? LockScreenLogo { get; set; }
+
+        public string? SplashBackgroundColor { get; set; }
+
+        public string? SplashImage { get; set; }
+
+        public bool HasAnyOverride =>
+            !string.IsNullOrEmpty(AppDisplayName) ||
+            !string.IsNullOrEmpty(AppDescription) ||
+            !string.IsNullOrEmpty(Square150x150Logo) ||
+            !string.IsNullOrEmpty(Square44x44Logo) ||
+            !string.IsNullOrEmpty(Wide310x150Logo) ||
+            !string.IsNullOrEmpty(StoreLogo) ||
+            !string.IsNullOrEmpty(LockScreenLogo) ||
+            !string.IsNullOrEmpty(SplashBackgroundColor) ||
+            !string.IsNullOrEmpty(SplashImage);
+    }
+
+    public sealed class ManifestOverrideResult
+    {
+        public ManifestOverrideResult(ManifestOverrideStatus status, int updatedCount, string message)
+        {
+            Status = status;
+            UpdatedCount = updatedCount;
+            Message = message;
+        }
+
+        public ManifestOverrideStatus Status { get; }
+
+        public int UpdatedCount { get; }
+
+        public string Message { get; }
+
+        public bool WroteTarget => Status == ManifestOverrideStatus.Updated;
     }
 }
