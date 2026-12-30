@@ -1,8 +1,9 @@
 using System;
 using System.Runtime.InteropServices;
-using System.Text.Json;
+using System.Threading;
 using Windows.ApplicationModel;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -14,16 +15,23 @@ namespace __PROJECT_NAME__
     {
         Microsoft.UI.Xaml.Window MainWindow { get; }
         Microsoft.UI.Xaml.Window Window { get; }
+        bool ExitSupported { get; }
+        void RequestShutdown();
     }
 
     sealed partial class App : Application, INativeScriptApp
     {
         private const string LastLaunchArgsKey = "LastLaunchArgs";
         private readonly RuntimeHost _runtimeHost = new RuntimeHost();
+        private readonly DispatcherQueue _dispatcherQueue;
+        private static volatile App _instance;
+        private int _shutdownRequested;
 
+        internal static App Instance => _instance;
         internal static Window CurrentWindow { get; private set; }
         public Window MainWindow => CurrentWindow;
         public Window Window => CurrentWindow;
+        public bool ExitSupported => true;
 
          enum AppEventKind
         {
@@ -38,15 +46,18 @@ namespace __PROJECT_NAME__
 
         public App()
         {
+            _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
             UseFullPriPathWhenUnpackaged();
 			this.InitializeComponent();
+            CrashDiagnostics.InstallGlobalHandlers();
+            this.UnhandledException += OnUnhandledException;
+            // Publish before creating CurrentWindow because WinUI can trigger OnLaunched synchronously.
+            _instance = this;
 			CurrentWindow ??= new Window();
 
-            CrashDiagnostics.InstallGlobalHandlers();
-            CurrentWindow.Closed += OnWindowClosed;
+            CurrentWindow.AppWindow.Destroying += OnWindowDestroying;
             CurrentWindow.Activated += OnWindowActivated;
             CurrentWindow.VisibilityChanged += OnWindowVisibilityChanged;
-            this.UnhandledException += OnUnhandledException;
         }
 
         /// Unpackaged, XAML's default ResourceManager has Windows App SDK 1.6's MRM build the
@@ -70,10 +81,8 @@ namespace __PROJECT_NAME__
         {
             _runtimeHost.Initialize();
 
-            // Capture before any await — continuations may resume on a thread pool thread.
-            var dispatcherQueue = DispatcherQueue.GetForCurrentThread();
 #if DEBUG
-            DevSessionWatchdog.Start(dispatcherQueue);
+            DevSessionWatchdog.Start(_dispatcherQueue);
 #endif
 
             // Show crash report from the previous run if one exists.
@@ -91,14 +100,23 @@ namespace __PROJECT_NAME__
             }
             catch { }
 
+            if (Volatile.Read(ref _shutdownRequested) != 0)
+            {
+                return;
+            }
+
             string jsError = null;
             try
             {
                 _runtimeHost.RunMainScript();
-                // Tells the app it may end itself (Application.Exit()) once its last window closes.
+                if (Volatile.Read(ref _shutdownRequested) != 0)
+                {
+                    return;
+                }
+                // Tells the app the host supports clean shutdown once its last window closes.
                 _runtimeHost.NotifyAppEvent((int)AppEventKind.ExitSupported, null);
                 jsError = _runtimeHost.GetLastJsError();
-                if (!string.IsNullOrEmpty(jsError))
+                if (!string.IsNullOrEmpty(jsError) && Volatile.Read(ref _shutdownRequested) == 0)
                 {
                     CrashDiagnostics.WriteMessage("JS Error", jsError);
                     var report = CrashDiagnostics.BuildErrorReport(null, jsError);
@@ -113,14 +131,27 @@ namespace __PROJECT_NAME__
                 CrashDiagnostics.WriteExceptionReport("RunMainScript", scriptEx, null);
                 var report = CrashDiagnostics.BuildErrorReport(scriptEx, jsError);
                 CrashDiagnostics.WriteToTraceLog(report);
-                await CrashDiagnostics.ShowCrashDialogAsync("Script Execution Error", report);
+                if (Volatile.Read(ref _shutdownRequested) == 0)
+                {
+                    await CrashDiagnostics.ShowCrashDialogAsync("Script Execution Error", report);
+                }
+            }
+
+            if (Volatile.Read(ref _shutdownRequested) != 0)
+            {
+                return;
             }
 
             void ShowMainWindow()
             {
+                if (Volatile.Read(ref _shutdownRequested) != 0)
+                {
+                    return;
+                }
+
                 StartPump();
 #if DEBUG
-                _runtimeHost.WatchLiveSync(DispatcherQueue.GetForCurrentThread());
+                _runtimeHost.WatchLiveSync(_dispatcherQueue);
 #endif
 
                 try
@@ -135,29 +166,59 @@ namespace __PROJECT_NAME__
 
             // After any await, the continuation may run on a thread pool thread.
             // Schedule all UI-thread-required operations through the dispatcher queue.
-            if (dispatcherQueue?.HasThreadAccess == true)
+            if (_dispatcherQueue?.HasThreadAccess == true)
             {
                 ShowMainWindow();
             }
-            else if (!(dispatcherQueue?.TryEnqueue(ShowMainWindow) ?? false))
+            else
             {
-                ShowMainWindow();
+                _dispatcherQueue?.TryEnqueue(ShowMainWindow);
             }
         }
 
-        // This window is never shown, so it only closes when the app exits. JavaScript ends the app
-        // itself (Application.Exit()) once its last window closes, from inside a callback: the
-        // runtime is still on the stack then, so it is disposed after the current dispatcher work
-        // item has unwound.
-        private void OnWindowClosed(object sender, WindowEventArgs e)
+        public void RequestShutdown()
         {
+            if (Volatile.Read(ref _shutdownRequested) != 0)
+            {
+                return;
+            }
+
+            // Always marshal through the dispatcher so any active JS/Rust call frame
+            // unwinds before NotifyAppEvent(Exit) and runtime disposal run.
+            _dispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Normal, BeginShutdownOnUIThread);
+        }
+
+        private void OnWindowDestroying(AppWindow sender, object args)
+        {
+            RequestShutdown();
+        }
+
+        private void BeginShutdownOnUIThread()
+        {
+            if (Interlocked.Exchange(ref _shutdownRequested, 1) != 0)
+            {
+                return;
+            }
+
             StopPump();
+
+            var window = CurrentWindow;
+            if (window != null)
+            {
+                try
+                {
+                    window.AppWindow.Destroying -= OnWindowDestroying;
+                    window.Activated -= OnWindowActivated;
+                    window.VisibilityChanged -= OnWindowVisibilityChanged;
+                }
+                catch { }
+            }
+
             _runtimeHost.NotifyAppEvent((int)AppEventKind.Exit, null);
             try { ApplicationData.Current.LocalSettings.Values[LastLaunchArgsKey] = string.Empty; }
             catch (InvalidOperationException) { } // unpackaged: no ApplicationData
 
-            var dispatcherQueue = DispatcherQueue.GetForCurrentThread();
-            if (dispatcherQueue == null || !dispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, Shutdown))
+            if (_dispatcherQueue == null || !_dispatcherQueue.TryEnqueue(DispatcherQueuePriority.Normal, Shutdown))
             {
                 Shutdown();
             }
@@ -168,22 +229,49 @@ namespace __PROJECT_NAME__
 
         private void Shutdown()
         {
-            _runtimeHost.Dispose();
+            _instance = null;
 
-            // WinUI ignores Application.Exit() while no activated window is open
-            // (microsoft-ui-xaml#5931), which is the case once the app's windows have all closed,
-            // so the message loop is ended directly.
-            PostQuitMessage(0);
+            var window = CurrentWindow;
+            if (window != null)
+            {
+                CurrentWindow = null;
+                try { window.Close(); }
+                catch { }
+            }
+
+            try
+            {
+                // Close any remaining visible WinUI windows before tearing down the runtime
+                // so XAML Unloaded/Closed callbacks don't fire into a disposed isolate.
+                try { this.Exit(); }
+                catch { }
+
+                _runtimeHost.Dispose();
+            }
+            finally
+            {
+                // WinUI ignores Application.Exit() while no activated window is open
+                // (microsoft-ui-xaml#5931), so end the message loop directly.
+                PostQuitMessage(0);
+            }
         }
 
         private void OnWindowActivated(object sender, WindowActivatedEventArgs e)
         {
-             var kind = e.WindowActivationState == WindowActivationState.Deactivated ? AppEventKind.Deactivated : AppEventKind.Activated;
+            if (Volatile.Read(ref _shutdownRequested) != 0)
+            {
+                return;
+            }
+            var kind = e.WindowActivationState == WindowActivationState.Deactivated ? AppEventKind.Deactivated : AppEventKind.Activated;
             _runtimeHost.NotifyAppEvent((int)kind, null);
         }
 
         private void OnWindowVisibilityChanged(object sender, WindowVisibilityChangedEventArgs e)
         {
+            if (Volatile.Read(ref _shutdownRequested) != 0)
+            {
+                return;
+            }
             var kind = e.Visible ? AppEventKind.Shown : AppEventKind.Hidden;
             _runtimeHost.NotifyAppEvent((int)kind, null);
         }
@@ -191,9 +279,13 @@ namespace __PROJECT_NAME__
         private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
         {
             e.Handled = true;
+            if (Volatile.Read(ref _shutdownRequested) != 0)
+            {
+                return;
+            }
             var jsError = _runtimeHost.GetLastJsError();
 
-             var message = e.Message ?? jsError ?? "Unhandled exception";
+            var message = e.Message ?? jsError ?? "Unhandled exception";
             _runtimeHost.NotifyAppEvent((int)AppEventKind.UncaughtError, message);
 
             CrashDiagnostics.WriteExceptionReport(
@@ -226,16 +318,18 @@ namespace __PROJECT_NAME__
         //      a pump between frames would also run requestAnimationFrame callbacks off the vsync.
         // Either way the actual pump runs as an ordinary dispatcher work item OUTSIDE the render walk,
         // where mutating the tree is legal. _pumpQueued keeps at most one pump in flight, so the two
-        // sources never double-pump and work items can't pile up. All fields are touched only on the UI
-        // thread, so no synchronization is needed.
-        private DispatcherQueue _dispatcherQueue;
+        // sources never double-pump and work items can't pile up. Pump state fields are touched only
+        // on the UI thread; shutdown coordination uses _shutdownRequested atomically.
         private DispatcherQueueTimer _pumpHeartbeat;
         private bool _pumpQueued;
         private long _lastRenderFrame;
 
         private void StartPump()
         {
-            _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
+            if (Volatile.Read(ref _shutdownRequested) != 0)
+            {
+                return;
+            }
 
             CompositionTarget.Rendering -= OnRenderFrame;
             CompositionTarget.Rendering += OnRenderFrame;
@@ -279,7 +373,7 @@ namespace __PROJECT_NAME__
 
         private void SchedulePump()
         {
-            if (_pumpQueued)
+            if (_pumpQueued || Volatile.Read(ref _shutdownRequested) != 0)
             {
                 return;
             }
@@ -291,14 +385,35 @@ namespace __PROJECT_NAME__
             }
 
             _pumpQueued = true;
-            dispatcherQueue.TryEnqueue(() =>
+            if (!dispatcherQueue.TryEnqueue(() =>
             {
                 _pumpQueued = false;
+                if (Volatile.Read(ref _shutdownRequested) != 0)
+                {
+                    return;
+                }
                 _runtimeHost.PumpTimers();
 #if DEBUG
+                if (Volatile.Read(ref _shutdownRequested) != 0)
+                {
+                    return;
+                }
                 _runtimeHost.PumpDevtools();
 #endif
-            });
+            }))
+            {
+                _pumpQueued = false;
+            }
         }
+    }
+}
+
+namespace NativeScriptHost
+{
+    public static class AppHost
+    {
+        public static bool ExitSupported => global::__PROJECT_NAME__.App.Instance?.ExitSupported ?? false;
+
+        public static void RequestShutdown() => global::__PROJECT_NAME__.App.Instance?.RequestShutdown();
     }
 }

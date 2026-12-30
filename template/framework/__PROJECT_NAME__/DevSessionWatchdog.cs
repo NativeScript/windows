@@ -5,7 +5,6 @@ using System.IO;
 using System.Text.Json;
 using System.Threading;
 using Microsoft.UI.Dispatching;
-using Microsoft.UI.Xaml;
 
 namespace __PROJECT_NAME__
 {
@@ -28,14 +27,13 @@ namespace __PROJECT_NAME__
         // How long the app gets to shut down normally before the process is ended.
         private const int ExitGraceMs = 3000;
 
-        private static Process _session;
+        private static int _started;
 
         public static void Start(DispatcherQueue dispatcherQueue)
         {
-            if (_session != null) return;
+            if (Interlocked.Exchange(ref _started, 1) != 0) return;
             var session = OpenSession();
             if (session == null) return;
-            _session = session;
 
             var watcher = new Thread(() => WaitAndExit(session, dispatcherQueue))
             {
@@ -67,26 +65,16 @@ namespace __PROJECT_NAME__
                 try
                 {
                     var actualStart = new DateTimeOffset(process.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds();
-                    if (Math.Abs(actualStart - startTime) > StartTimeToleranceMs)
+                    if (Math.Abs(actualStart - startTime) <= StartTimeToleranceMs && !process.HasExited)
                     {
-                        process.Dispose();
-                        return null;
-                    }
-                    // Opens the handle WaitForExit uses while the process is known to be the CLI.
-                    if (process.HasExited)
-                    {
-                        process.Dispose();
-                        return null;
+                        Debug.WriteLine($"[NativeScript] Exits with the dev session (PID {pid}).");
+                        return process;
                     }
                 }
-                catch
-                {
-                    process.Dispose();
-                    return null;
-                }
+                catch { }
 
-                Debug.WriteLine($"[NativeScript] Exits with the dev session (PID {pid}).");
-                return process;
+                process.Dispose();
+                return null;
             }
             catch (Exception ex)
             {
@@ -97,18 +85,20 @@ namespace __PROJECT_NAME__
 
         private static void WaitAndExit(Process session, DispatcherQueue dispatcherQueue)
         {
-            try { session.WaitForExit(); }
-            catch { return; }
+            using (session)
+            {
+                try { session.WaitForExit(); }
+                catch { return; }
+            }
 
             Debug.WriteLine("[NativeScript] Dev session ended, exiting.");
             var queued = dispatcherQueue != null && dispatcherQueue.TryEnqueue(() =>
             {
-                try { Application.Current?.Exit(); }
+                try { App.Instance?.RequestShutdown(); }
                 catch { }
             });
 
-            // Application.Exit() does nothing while no window is activated (microsoft-ui-xaml#5931),
-            // and the UI thread may be stuck, so the process is ended if it is still here.
+            // Safety net in case the UI thread is wedged and cannot process shutdown.
             if (queued) Thread.Sleep(ExitGraceMs);
             Environment.Exit(0);
         }
