@@ -73,7 +73,8 @@ describeIfGc("Lifetime of JS subclass instances", () => {
 			const child = container.Children.GetAt(0);
 			expect(child instanceof Sized).toBe(true);
 			expect(child.width).toBe(77);
-			expect(child.DesiredSize.Width).toBe(77);
+			// Layout rounds to whole pixels: 76.8 on a 125% display.
+			expect(child.DesiredSize.Width).toBeCloseTo(77, 0);
 		} finally {
 			detach(container);
 		}
