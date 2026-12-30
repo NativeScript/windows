@@ -1,7 +1,8 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <!-- Directory.Build.targets for the Windows project template.
-       This file applies manifest overrides at build time using XmlPoke.
-       Place in the template root so generated projects inherit it. -->
+       Applies manifest overrides and merges App_Resources\Windows\Package.appxmanifest
+       in a single idempotent pass (preserving Package.appxmanifest mtime when unchanged)
+       when ManifestMerger.dll is available, falling back to XmlPoke otherwise. -->
   <!-- Default properties are provided in Directory.Build.props so they can be
        easily overridden per-app or via MSBuild /p: properties. -->
 
@@ -14,28 +15,40 @@
 
   <UsingTask TaskName="MergeAppxManifest" AssemblyFile="$(ManifestMergerAssembly)" Condition="Exists('$(ManifestMergerAssembly)')" />
 
-  <Target Name="MergeAppResourcesManifest" AfterTargets="ApplyManifestOverrides" Condition="Exists('$(MSBuildProjectDirectory)\Package.appxmanifest')">
+  <Target Name="ApplyManifestOverrides"
+          BeforeTargets="BeforeBuild"
+          DependsOnTargets="_ApplyManifestOverridesFallback"
+          Condition="Exists('$(MSBuildProjectDirectory)\Package.appxmanifest')">
     <PropertyGroup>
       <_AppResourcesManifest>$(MSBuildProjectDirectory)\App_Resources\Windows\Package.appxmanifest</_AppResourcesManifest>
       <!-- Allow CLI or callers to override the source manifest via MSBuild property 'AppResourcesManifestPath' -->
       <_AppResourcesManifest Condition="'$(AppResourcesManifestPath)' != ''">$(AppResourcesManifestPath)</_AppResourcesManifest>
-      <!-- Fallback template manifest name (no '.partial' suffix) -->
-      <_PartialManifest>$(MSBuildProjectDirectory)\Package.appxmanifest</_PartialManifest>
-      <_ManifestToMerge>$(_PartialManifest)</_ManifestToMerge>
-      <_ManifestToMerge Condition="Exists('$(_AppResourcesManifest)')">$(_AppResourcesManifest)</_ManifestToMerge>
     </PropertyGroup>
     <ItemGroup>
       <_ManifestMergerSchemaFiles Include="$(ManifestMergerSchemaFiles)" Condition="'$(ManifestMergerSchemaFiles)' != ''" />
     </ItemGroup>
-    <Message Text="Merging app manifest (if present) into generated Package.appxmanifest (app wins)" Importance="Low" />
-    <MergeAppxManifest SourceManifest="$(_ManifestToMerge)"
+    <MergeAppxManifest SourceManifest="$(_AppResourcesManifest)"
                        TargetManifest="$(MSBuildProjectDirectory)\Package.appxmanifest"
                        ValidateMergedManifest="$(ValidateMergedManifest)"
                        TreatValidationErrorsAsWarnings="$(TreatManifestValidationErrorsAsWarnings)"
                        LogMergeDiagnosticsAsWarnings="$(LogManifestMergeDiagnosticsAsWarnings)"
                        SchemaFiles="@(_ManifestMergerSchemaFiles)"
-                       Condition="Exists('$(ManifestMergerAssembly)') and Exists('$(_ManifestToMerge)')" />
+                       AppDisplayName="$(AppDisplayName)"
+                       AppDescription="$(AppDescription)"
+                       Square150x150Logo="$(Square150x150Logo)"
+                       Square44x44Logo="$(Square44x44Logo)"
+                       Wide310x150Logo="$(Wide310x150Logo)"
+                       StoreLogo="$(StoreLogo)"
+                       LockScreenLogo="$(LockScreenLogo)"
+                       SplashBackgroundColor="$(SplashBackgroundColor)"
+                       SplashImage="$(SplashImage)"
+                       Condition="Exists('$(ManifestMergerAssembly)')" />
   </Target>
+
+  <!-- Kept as a target anchor for projects hooking BeforeTargets/AfterTargets="MergeAppResourcesManifest". -->
+  <Target Name="MergeAppResourcesManifest"
+          AfterTargets="ApplyManifestOverrides"
+          Condition="Exists('$(MSBuildProjectDirectory)\Package.appxmanifest')" />
 
   <Target Name="WarnMissingManifestMerger"
           BeforeTargets="MergeAppResourcesManifest"
@@ -43,29 +56,26 @@
     <Warning Text="ManifestMerger task assembly was not found at '$(ManifestMergerAssembly)'; app manifest resources will not be merged." />
   </Target>
 
-  <Target Name="ApplyManifestOverrides" BeforeTargets="BeforeBuild" Condition="Exists('$(MSBuildProjectDirectory)\Package.appxmanifest')">
+  <!-- Fallback when ManifestMerger.dll has not been staged yet. -->
+  <Target Name="_ApplyManifestOverridesFallback"
+          Condition="Exists('$(MSBuildProjectDirectory)\Package.appxmanifest') and !Exists('$(ManifestMergerAssembly)')">
     <Message Text="Applying manifest overrides (VisualElements, logos, splash) via XmlPoke..." Importance="High" />
 
-    <!-- DisplayName (app tile / taskbar / Start / alt-tab) -->
     <XmlPoke XmlInputPath="$(MSBuildProjectDirectory)\Package.appxmanifest"
              Query="/*[local-name()='Package']/*[local-name()='Applications']/*[local-name()='Application']/*[local-name()='VisualElements']/@DisplayName"
              Value="$(AppDisplayName)"
              Condition="'$(AppDisplayName)' != ''" />
 
-    <!-- Package DisplayName (Properties) — keep it in sync with the app name instead of leaving the
-         raw project name. The XmlPoke above only touches the per-app VisualElements name. -->
     <XmlPoke XmlInputPath="$(MSBuildProjectDirectory)\Package.appxmanifest"
              Query="/*[local-name()='Package']/*[local-name()='Properties']/*[local-name()='DisplayName']"
              Value="$(AppDisplayName)"
              Condition="'$(AppDisplayName)' != ''" />
 
-    <!-- Description -->
     <XmlPoke XmlInputPath="$(MSBuildProjectDirectory)\Package.appxmanifest"
              Query="/*[local-name()='Package']/*[local-name()='Applications']/*[local-name()='Application']/*[local-name()='VisualElements']/@Description"
              Value="$(AppDescription)"
              Condition="'$(AppDescription)' != ''" />
 
-    <!-- Logos -->
     <XmlPoke XmlInputPath="$(MSBuildProjectDirectory)\Package.appxmanifest"
              Query="/*[local-name()='Package']/*[local-name()='Applications']/*[local-name()='Application']/*[local-name()='VisualElements']/@Square150x150Logo"
              Value="$(Square150x150Logo)"
@@ -91,7 +101,6 @@
              Value="$(LockScreenLogo)"
              Condition="'$(LockScreenLogo)' != ''" />
 
-    <!-- BackgroundColor and SplashScreen image -->
     <XmlPoke XmlInputPath="$(MSBuildProjectDirectory)\Package.appxmanifest"
              Query="/*[local-name()='Package']/*[local-name()='Applications']/*[local-name()='Application']/*[local-name()='VisualElements']/@BackgroundColor"
              Value="$(SplashBackgroundColor)"
@@ -101,6 +110,5 @@
              Query="/*[local-name()='Package']/*[local-name()='Applications']/*[local-name()='Application']/*[local-name()='VisualElements']/*[local-name()='SplashScreen']/@Image"
              Value="$(SplashImage)"
              Condition="'$(SplashImage)' != ''" />
-
   </Target>
 </Project>

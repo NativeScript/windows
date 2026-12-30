@@ -7,24 +7,21 @@ namespace NativeScript.Windows.ManifestMerger
 {
     public sealed class AppxManifestMerger
     {
-        public ManifestMergeResult MergeFiles(string sourceManifest, string targetManifest, ManifestMergeOptions? options = null)
+        public ManifestMergeResult MergeFiles(
+            string? sourceManifest,
+            string targetManifest,
+            ManifestMergeOptions? options = null,
+            ManifestOverrideOptions? overrideOptions = null)
         {
-            if (string.IsNullOrWhiteSpace(sourceManifest))
-            {
-                throw new ArgumentException("Source manifest path is required.", nameof(sourceManifest));
-            }
-
             if (string.IsNullOrWhiteSpace(targetManifest))
             {
                 throw new ArgumentException("Target manifest path is required.", nameof(targetManifest));
             }
 
-            if (!File.Exists(sourceManifest))
+            var hasOverrides = overrideOptions?.HasAnyOverride == true;
+            if (!hasOverrides && string.IsNullOrWhiteSpace(sourceManifest))
             {
-                return new ManifestMergeResult(
-                    ManifestMergeStatus.SourceMissing,
-                    "No source manifest found: " + sourceManifest,
-                    new ManifestMergePlan());
+                throw new ArgumentException("Source manifest path is required.", nameof(sourceManifest));
             }
 
             if (!File.Exists(targetManifest))
@@ -35,33 +32,113 @@ namespace NativeScript.Windows.ManifestMerger
                     new ManifestMergePlan());
             }
 
-            var sourceFullPath = Path.GetFullPath(sourceManifest);
-            var targetFullPath = Path.GetFullPath(targetManifest);
-            if (string.Equals(sourceFullPath, targetFullPath, StringComparison.OrdinalIgnoreCase))
+            var targetFullPath = ManifestXmlFile.ResolvePath(targetManifest);
+            var targetDirectory = Path.GetDirectoryName(targetFullPath);
+            var hasSourcePath = !string.IsNullOrWhiteSpace(sourceManifest);
+            var resolvedSourcePath = hasSourcePath
+                ? ManifestXmlFile.ResolvePath(sourceManifest!, targetDirectory)
+                : string.Empty;
+
+            var sourceExists = hasSourcePath && File.Exists(resolvedSourcePath);
+            var isSameFile = hasSourcePath && ManifestXmlFile.AreSamePath(resolvedSourcePath, targetFullPath, targetDirectory);
+
+            if (!hasOverrides)
             {
-                return new ManifestMergeResult(
-                    ManifestMergeStatus.SameFile,
-                    "Source and target manifest are the same file: " + targetManifest,
-                    new ManifestMergePlan());
+                if (!sourceExists)
+                {
+                    return new ManifestMergeResult(
+                        ManifestMergeStatus.SourceMissing,
+                        "No source manifest found: " + sourceManifest,
+                        new ManifestMergePlan());
+                }
+
+                if (isSameFile)
+                {
+                    return new ManifestMergeResult(
+                        ManifestMergeStatus.SameFile,
+                        "Source and target manifest are the same file: " + targetManifest,
+                        new ManifestMergePlan());
+                }
             }
 
-            var source = XDocument.Load(sourceManifest);
-            var target = XDocument.Load(targetManifest);
-            var plan = Merge(source, target, options);
+            // Load both manifests before mutating or writing so malformed source XML never leaves
+            // the target partially modified on disk.
+            var shouldMergeSource = sourceExists && !isSameFile;
+            var sourceDoc = shouldMergeSource
+                ? ManifestXmlFile.Load(resolvedSourcePath, LoadOptions.None).Document
+                : null;
+            var targetFile = ManifestXmlFile.Load(targetManifest);
+            var target = targetFile.Document;
+
+            var overrideUpdates = hasOverrides
+                ? new AppxManifestOverrider().Apply(target, overrideOptions!)
+                : 0;
+
+            ManifestMergePlan plan;
+            if (sourceDoc != null)
+            {
+                plan = Merge(sourceDoc, target, options);
+            }
+            else
+            {
+                plan = new ManifestMergePlan();
+                ValidateIfRequested(target, options, plan);
+            }
+
             if (plan.HasErrors)
             {
                 return new ManifestMergeResult(
                     ManifestMergeStatus.ValidationFailed,
-                    "Merged manifest from " + sourceManifest + " into " + targetManifest + " was not saved because validation failed.",
+                    "Merged manifest into " + targetManifest + " was not saved because validation failed.",
                     plan);
             }
 
-            target.Save(targetManifest);
+            if (overrideUpdates == 0 && !plan.HasMutations)
+            {
+                return new ManifestMergeResult(
+                    ManifestMergeStatus.Unchanged,
+                    "Manifest already up to date; skipped writing " + targetManifest,
+                    FilterDiagnosticsForUnchanged(plan, hasOverrides));
+            }
+
+            if (!targetFile.WriteIfChanged(targetManifest, target))
+            {
+                return new ManifestMergeResult(
+                    ManifestMergeStatus.Unchanged,
+                    "Manifest already up to date; skipped writing " + targetManifest,
+                    FilterDiagnosticsForUnchanged(plan, hasOverrides));
+            }
+
+            var message = sourceDoc != null
+                ? "Merged manifest from " + sourceManifest + " into " + targetManifest
+                : "Applied " + overrideUpdates + " manifest override(s) to " + targetManifest;
 
             return new ManifestMergeResult(
                 ManifestMergeStatus.Merged,
-                "Merged manifest from " + sourceManifest + " into " + targetManifest,
+                message,
                 plan);
+        }
+
+        // When overrides + merge round-trip back to the exact bytes already on disk, suppress
+        // transient MM001/MM002 churn diagnostics caused by the in-memory override step while
+        // retaining any validation diagnostics.
+        private static ManifestMergePlan FilterDiagnosticsForUnchanged(ManifestMergePlan plan, bool hadOverrides)
+        {
+            if (!hadOverrides || plan.Diagnostics.Count == 0)
+            {
+                return plan;
+            }
+
+            var filtered = new ManifestMergePlan();
+            foreach (var diagnostic in plan.Diagnostics)
+            {
+                if (diagnostic.Code == ManifestDiagnosticCodes.Validation)
+                {
+                    filtered.AddDiagnostic(diagnostic.Severity, diagnostic.Code, diagnostic.Path, diagnostic.Message);
+                }
+            }
+
+            return filtered;
         }
 
         public ManifestMergePlan Merge(XDocument source, XDocument target, ManifestMergeOptions? options = null)
@@ -102,7 +179,12 @@ namespace NativeScript.Windows.ManifestMerger
                 throw new ArgumentException("Target manifest path is required.", nameof(targetManifest));
             }
 
-            return Diff(XDocument.Load(sourceManifest), XDocument.Load(targetManifest), options);
+            var targetFullPath = ManifestXmlFile.ResolvePath(targetManifest);
+            var resolvedSourcePath = ManifestXmlFile.ResolvePath(sourceManifest, Path.GetDirectoryName(targetFullPath));
+            return Diff(
+                ManifestXmlFile.Load(resolvedSourcePath, LoadOptions.None).Document,
+                ManifestXmlFile.Load(targetManifest).Document,
+                options);
         }
 
         private static void MergeCore(XDocument source, XDocument target, ManifestMergePlan plan, bool dryRun)
