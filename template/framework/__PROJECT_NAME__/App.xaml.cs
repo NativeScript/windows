@@ -77,7 +77,7 @@ namespace __PROJECT_NAME__
                 args.CustomResourceManager = new Microsoft.Windows.ApplicationModel.Resources.ResourceManager(pri);
         }
 
-        protected override async void OnLaunched(LaunchActivatedEventArgs e)
+        protected override void OnLaunched(LaunchActivatedEventArgs e)
         {
             _runtimeHost.Initialize();
 
@@ -85,27 +85,23 @@ namespace __PROJECT_NAME__
             DevSessionWatchdog.Start(_dispatcherQueue);
 #endif
 
-            // Show crash report from the previous run if one exists.
-            try
-            {
-                var panicLogPath = System.IO.Path.Combine(
-                    RuntimeHost.LocalFolderPath, "nativescript-panic.log");
-                if (System.IO.File.Exists(panicLogPath))
-                {
-                    var content = System.IO.File.ReadAllText(panicLogPath);
-                    System.IO.File.Delete(panicLogPath);
-                    if (!string.IsNullOrWhiteSpace(content))
-                        await CrashDiagnostics.ShowCrashDialogAsync("Crash from previous run", content);
-                }
-            }
-            catch { }
+            var previousPanic = CrashDiagnostics.ConsumePreviousPanicLog();
+            (string Heading, string Report)? pendingError = null;
+#if !DEBUG
+            bool startupFailed = false;
+#endif
 
-            if (Volatile.Read(ref _shutdownRequested) != 0)
+            void RecordStartupError(string heading, string source, Exception ex, string jsErr)
             {
-                return;
+                var extra = previousPanic != null ? "Previous Run Panic:\n" + previousPanic : null;
+                previousPanic = null;
+                var report = CrashDiagnostics.RecordErrorReport(source, ex, jsErr, extra);
+                pendingError = (heading, report);
+#if !DEBUG
+                startupFailed = true;
+#endif
             }
 
-            string jsError = null;
             try
             {
                 _runtimeHost.RunMainScript();
@@ -115,26 +111,23 @@ namespace __PROJECT_NAME__
                 }
                 // Tells the app the host supports clean shutdown once its last window closes.
                 _runtimeHost.NotifyAppEvent((int)AppEventKind.ExitSupported, null);
-                jsError = _runtimeHost.GetLastJsError();
+                var jsError = _runtimeHost.GetLastJsError();
                 if (!string.IsNullOrEmpty(jsError) && Volatile.Read(ref _shutdownRequested) == 0)
                 {
-                    CrashDiagnostics.WriteMessage("JS Error", jsError);
-                    var report = CrashDiagnostics.BuildErrorReport(null, jsError);
-                    CrashDiagnostics.WriteToTraceLog(report);
-                    await CrashDiagnostics.ShowCrashDialogAsync("JavaScript Error", report);
+                    RecordStartupError("JavaScript Error", "JS Error", null, jsError);
                 }
             }
             catch (Exception scriptEx)
             {
-                jsError = _runtimeHost.GetLastJsError();
+                var jsError = _runtimeHost.GetLastJsError();
                 System.Diagnostics.Debug.WriteLine($"[NativeScript] Script exception: {scriptEx.Message}");
-                CrashDiagnostics.WriteExceptionReport("RunMainScript", scriptEx, null);
-                var report = CrashDiagnostics.BuildErrorReport(scriptEx, jsError);
-                CrashDiagnostics.WriteToTraceLog(report);
-                if (Volatile.Read(ref _shutdownRequested) == 0)
-                {
-                    await CrashDiagnostics.ShowCrashDialogAsync("Script Execution Error", report);
-                }
+                RecordStartupError("Script Execution Error", "RunMainScript", scriptEx, jsError);
+            }
+
+            if (previousPanic != null)
+            {
+                var report = CrashDiagnostics.RecordErrorReport("Previous Run Panic", null, null, previousPanic);
+                pendingError ??= ("Crash from previous run", report);
             }
 
             if (Volatile.Read(ref _shutdownRequested) != 0)
@@ -142,37 +135,43 @@ namespace __PROJECT_NAME__
                 return;
             }
 
-            void ShowMainWindow()
+            try
             {
-                if (Volatile.Read(ref _shutdownRequested) != 0)
+                if (CurrentWindow?.Content != null)
                 {
-                    return;
+                    CurrentWindow.Activate();
                 }
+            }
+            catch { }
 
-                StartPump();
-#if DEBUG
-                _runtimeHost.WatchLiveSync(_dispatcherQueue);
+#if !DEBUG
+            // In Release, no crash dialog is shown; if startup failed before any visible window
+            // opened, shut down cleanly instead of leaving a headless process running forever.
+            if (startupFailed && CurrentWindow?.Content == null && !HasVisibleWindowOnCurrentThread())
+            {
+                RequestShutdown();
+                return;
+            }
 #endif
 
-                try
-                {
-                    if (CurrentWindow?.Content != null)
-                    {
-                        CurrentWindow.Activate();
-                    }
-                }
-                catch { }
-            }
+            // Start the pump and LiveSync watcher before surfacing any startup error dialog
+            // so HMR/LiveSync can recover from startup errors without manual dismissal.
+            StartPump();
+#if DEBUG
+            _runtimeHost.WatchLiveSync(_dispatcherQueue);
+#endif
 
-            // After any await, the continuation may run on a thread pool thread.
-            // Schedule all UI-thread-required operations through the dispatcher queue.
-            if (_dispatcherQueue?.HasThreadAccess == true)
+            if (pendingError.HasValue && Volatile.Read(ref _shutdownRequested) == 0)
             {
-                ShowMainWindow();
-            }
-            else
-            {
-                _dispatcherQueue?.TryEnqueue(ShowMainWindow);
+                var (heading, report) = pendingError.Value;
+                // Defer until App() finishes assigning CurrentWindow so the debug dialog has a valid owner HWND.
+                _dispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (Volatile.Read(ref _shutdownRequested) == 0)
+                    {
+                        _ = CrashDiagnostics.ShowCrashDialogAsync(heading, report);
+                    }
+                });
             }
         }
 
@@ -201,6 +200,9 @@ namespace __PROJECT_NAME__
             }
 
             StopPump();
+#if DEBUG
+            _runtimeHost.StopWatchingLiveSync();
+#endif
 
             var window = CurrentWindow;
             if (window != null)
@@ -226,6 +228,34 @@ namespace __PROJECT_NAME__
 
         [DllImport("user32.dll")]
         private static extern void PostQuitMessage(int exitCode);
+
+#if !DEBUG
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumThreadWindows(uint dwThreadId, EnumWindowsProc lpfn, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        private static bool HasVisibleWindowOnCurrentThread()
+        {
+            bool found = false;
+            EnumThreadWindows(GetCurrentThreadId(), (hWnd, _) =>
+            {
+                if (IsWindowVisible(hWnd))
+                {
+                    found = true;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+#endif
 
         private void Shutdown()
         {
@@ -288,13 +318,10 @@ namespace __PROJECT_NAME__
             var message = e.Message ?? jsError ?? "Unhandled exception";
             _runtimeHost.NotifyAppEvent((int)AppEventKind.UncaughtError, message);
 
-            CrashDiagnostics.WriteExceptionReport(
+            var report = CrashDiagnostics.RecordErrorReport(
                 "Xaml.UnhandledException",
                 e.Exception,
-                "JsError=" + (jsError ?? "<none>"));
-
-            var report = CrashDiagnostics.BuildErrorReport(e.Exception, jsError);
-            CrashDiagnostics.WriteToTraceLog(report);
+                jsError);
             var _ = CrashDiagnostics.ShowCrashDialogAsync(
                 e.Message ?? "Unhandled exception", report);
         }

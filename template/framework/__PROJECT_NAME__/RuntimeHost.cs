@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading;
 
 namespace __PROJECT_NAME__
 {
@@ -123,14 +124,27 @@ namespace __PROJECT_NAME__
         private const string LiveSyncMarker = "ns-livesync";
         private const string LiveSyncReadyMarker = "ns-livesync-ready";
 
+        private enum MarkerConsumeResult
+        {
+            Missing,
+            Consumed,
+            Locked
+        }
+
+        private const int MaxLiveSyncRetries = 3;
+        private const int LiveSyncRetryDelayMs = 25;
+
         private bool _waitForDebugger;
         private FileSystemWatcher _liveSyncWatcher;
+        private Microsoft.UI.Dispatching.DispatcherQueue _liveSyncDispatcher;
+        private Microsoft.UI.Dispatching.DispatcherQueueTimer _liveSyncRetryTimer;
+        private int _liveSyncRetryAttempt;
 
         /// Applies CLI file syncs while the app runs, by calling global.__onLiveSync() on the UI
         /// thread, as the Android and iOS runtimes do after a LiveSync.
         public void WatchLiveSync(Microsoft.UI.Dispatching.DispatcherQueue dispatcherQueue)
         {
-            if (!_initialized || _liveSyncWatcher != null || dispatcherQueue == null) return;
+            if (!_initialized || Volatile.Read(ref _liveSyncWatcher) != null || dispatcherQueue == null) return;
             try
             {
                 DeleteMarker(LiveSyncMarker);
@@ -138,23 +152,67 @@ namespace __PROJECT_NAME__
                 {
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite,
                 };
-                FileSystemEventHandler onMarker = (_, _) => dispatcherQueue.TryEnqueue(ApplyLiveSync);
+                FileSystemEventHandler onMarker = (_, _) => dispatcherQueue.TryEnqueue(() => ApplyLiveSync(resetRetries: true));
                 watcher.Created += onMarker;
                 watcher.Changed += onMarker;
+
+                _liveSyncDispatcher = dispatcherQueue;
+                if (Interlocked.CompareExchange(ref _liveSyncWatcher, watcher, null) != null)
+                {
+                    watcher.Dispose();
+                    return;
+                }
+
                 watcher.EnableRaisingEvents = true;
-                _liveSyncWatcher = watcher;
                 WriteMarker(LiveSyncReadyMarker, "");
             }
             catch (Exception ex)
             {
+                StopWatchingLiveSync();
                 System.Diagnostics.Debug.WriteLine($"[NativeScript LiveSync] Watch failed: {ex.Message}");
             }
         }
 
-        private void ApplyLiveSync()
+        private void OnLiveSyncRetryTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+        {
+            ApplyLiveSync(resetRetries: false);
+        }
+
+        private void ApplyLiveSync(bool resetRetries)
         {
             // One write raises several events; the first one consumes the marker.
-            if (!_initialized || !ConsumeMarker(LiveSyncMarker)) return;
+            if (!_initialized || Volatile.Read(ref _liveSyncWatcher) == null) return;
+            if (resetRetries)
+            {
+                _liveSyncRetryAttempt = 0;
+                _liveSyncRetryTimer?.Stop();
+            }
+
+            switch (TryConsumeMarker(LiveSyncMarker))
+            {
+                case MarkerConsumeResult.Missing:
+                    _liveSyncRetryAttempt = 0;
+                    return;
+                case MarkerConsumeResult.Locked:
+                    if (_liveSyncRetryAttempt < MaxLiveSyncRetries && _liveSyncDispatcher != null)
+                    {
+                        _liveSyncRetryAttempt++;
+                        if (_liveSyncRetryTimer == null)
+                        {
+                            _liveSyncRetryTimer = _liveSyncDispatcher.CreateTimer();
+                            _liveSyncRetryTimer.Interval = TimeSpan.FromMilliseconds(LiveSyncRetryDelayMs);
+                            _liveSyncRetryTimer.IsRepeating = false;
+                            _liveSyncRetryTimer.Tick += OnLiveSyncRetryTick;
+                        }
+                        _liveSyncRetryTimer.Start();
+                    }
+                    return;
+                case MarkerConsumeResult.Consumed:
+                    _liveSyncRetryAttempt = 0;
+                    _liveSyncRetryTimer?.Stop();
+                    break;
+            }
+
             try
             {
                 runtime_runscript(_runtime, "typeof __onLiveSync === 'function' && __onLiveSync();", "ns-livesync.js");
@@ -165,11 +223,24 @@ namespace __PROJECT_NAME__
             }
         }
 
-        private void StopWatchingLiveSync()
+        public void StopWatchingLiveSync()
         {
-            if (_liveSyncWatcher == null) return;
-            _liveSyncWatcher.Dispose();
-            _liveSyncWatcher = null;
+            var watcher = Interlocked.Exchange(ref _liveSyncWatcher, null);
+            var timer = Interlocked.Exchange(ref _liveSyncRetryTimer, null);
+            if (timer != null)
+            {
+                try
+                {
+                    timer.Stop();
+                    timer.Tick -= OnLiveSyncRetryTick;
+                }
+                catch { }
+            }
+            _liveSyncDispatcher = null;
+            _liveSyncRetryAttempt = 0;
+            if (watcher == null) return;
+            try { watcher.EnableRaisingEvents = false; } catch { }
+            try { watcher.Dispose(); } catch { }
             DeleteMarker(LiveSyncReadyMarker);
         }
 
@@ -309,15 +380,38 @@ namespace __PROJECT_NAME__
 
         private static bool ConsumeMarker(string name)
         {
+            for (int attempt = 0; attempt <= MaxLiveSyncRetries; attempt++)
+            {
+                var result = TryConsumeMarker(name);
+                if (result == MarkerConsumeResult.Consumed) return true;
+                if (result == MarkerConsumeResult.Missing) return false;
+                if (attempt < MaxLiveSyncRetries) Thread.Sleep(LiveSyncRetryDelayMs);
+            }
+            return false;
+        }
+
+        private static MarkerConsumeResult TryConsumeMarker(string name)
+        {
+            var markerPath = MarkerPath(name);
             try
             {
-                var markerPath = MarkerPath(name);
                 if (!File.Exists(markerPath))
-                    return false;
+                    return MarkerConsumeResult.Missing;
                 File.Delete(markerPath);
-                return true;
+                return MarkerConsumeResult.Consumed;
             }
-            catch { return false; }
+            catch (DirectoryNotFoundException)
+            {
+                return MarkerConsumeResult.Missing;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                return File.Exists(markerPath) ? MarkerConsumeResult.Locked : MarkerConsumeResult.Missing;
+            }
+            catch
+            {
+                return MarkerConsumeResult.Missing;
+            }
         }
 
         private static void WriteMarker(string name, string contents)
@@ -408,7 +502,6 @@ namespace __PROJECT_NAME__
                 }
                 catch (Exception ex)
                 {
-                    CrashDiagnostics.WriteExceptionReport("RuntimeHost.RunMainScript", ex, "Script=" + scriptPath);
                     System.Diagnostics.Debug.WriteLine($"[NativeScript Runtime] Script execution failed ({scriptPath}): {ex}");
                     throw;
                 }
