@@ -199,7 +199,7 @@ if (-not $SkipDotnet) {
     Get-ChildItem -Path $BridgeSrc -Recurse |
         Where-Object {
             $rel = $_.FullName.Substring($BridgeSrc.Length + 1)
-            $rel -notmatch '^(bin|obj|publish)(\\|$)'
+            $rel -notmatch '^(bin|obj|publish|publish_build)(\\|$)'
         } |
         ForEach-Object {
             $dest = Join-Path $BridgeDest $_.FullName.Substring($BridgeSrc.Length + 1)
