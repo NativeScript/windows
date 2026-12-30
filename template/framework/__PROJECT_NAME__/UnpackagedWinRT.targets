@@ -1,0 +1,278 @@
+<Project>
+  <!-- Ensure Package.appxmanifest is not treated as an MSIX AppxManifest item when
+       WindowsPackageType=None is set either via CLI /p: or inside App_Resources/plugins props. -->
+  <ItemGroup Condition="'$(WindowsPackageType)' == 'None'">
+    <AppxManifest Remove="Package.appxmanifest" />
+  </ItemGroup>
+
+  <!-- Extracts InProcessServer / ActivatableClass registrations from Package.appxmanifest into an
+       unpackaged SxS WinRT application manifest. Groups classes by DLL path case-insensitively,
+       deduplicates ActivatableClassId entries, preserves lowercase ThreadingModel, XML-escapes all
+       attributes, and writes the output file only when its content changes. -->
+  <UsingTask TaskName="NSExtractWinRTManifest"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll"
+             Condition="'$(WindowsPackageType)' == 'None'">
+    <ParameterGroup>
+      <InAppxManifest ParameterType="System.String" Required="true" />
+      <OutAppManifest ParameterType="System.String" Required="true" />
+      <RedirectDlls ParameterType="System.Boolean" />
+      <IncludeDefaultTrustInfo ParameterType="System.Boolean" />
+      <HasActivatableClasses ParameterType="System.Boolean" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.Collections.Generic" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Text" />
+      <Using Namespace="System.Xml" />
+      <Using Namespace="System.Xml.Linq" />
+      <Code Type="Fragment" Language="cs">
+        <![CDATA[
+          HasActivatableClasses = false;
+          var dllOrder = new List<string>();
+          var byDll = new Dictionary<string, List<KeyValuePair<string, string>>>(StringComparer.OrdinalIgnoreCase);
+          var seenClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+          if (!string.IsNullOrEmpty(InAppxManifest) && File.Exists(InAppxManifest))
+          {
+              XNamespace appxNs = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
+              var doc = XDocument.Load(InAppxManifest);
+              var pkg = doc.Element(appxNs + "Package");
+              if (pkg != null)
+              {
+                  foreach (var extensions in pkg.Elements(appxNs + "Extensions"))
+                  {
+                      foreach (var ext in extensions.Elements(appxNs + "Extension"))
+                      {
+                          foreach (var server in ext.Elements(appxNs + "InProcessServer"))
+                          {
+                              var pathEl = server.Element(appxNs + "Path");
+                              var dllPath = pathEl == null ? null : pathEl.Value.Trim();
+                              if (string.IsNullOrEmpty(dllPath))
+                              {
+                                  continue;
+                              }
+
+                              foreach (var cls in server.Elements(appxNs + "ActivatableClass"))
+                              {
+                                  var idAttr = cls.Attribute("ActivatableClassId");
+                                  var classId = idAttr == null ? null : idAttr.Value.Trim();
+                                  if (string.IsNullOrEmpty(classId) || !seenClasses.Add(classId))
+                                  {
+                                      continue;
+                                  }
+
+                                  var tmAttr = cls.Attribute("ThreadingModel");
+                                  var threading = tmAttr == null ? null : tmAttr.Value.Trim();
+                                  threading = string.IsNullOrEmpty(threading) ? "both" : threading.ToLowerInvariant();
+
+                                  List<KeyValuePair<string, string>> entries;
+                                  if (!byDll.TryGetValue(dllPath, out entries))
+                                  {
+                                      entries = new List<KeyValuePair<string, string>>();
+                                      byDll[dllPath] = entries;
+                                      dllOrder.Add(dllPath);
+                                  }
+
+                                  entries.Add(new KeyValuePair<string, string>(classId, threading));
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          if (dllOrder.Count == 0)
+          {
+              if (File.Exists(OutAppManifest))
+              {
+                  File.Delete(OutAppManifest);
+              }
+              return true;
+          }
+
+          HasActivatableClasses = true;
+
+          XNamespace asmV1 = "urn:schemas-microsoft-com:asm.v1";
+          XNamespace asmV2 = "urn:schemas-microsoft-com:asm.v2";
+          XNamespace asmV3 = "urn:schemas-microsoft-com:asm.v3";
+          XNamespace winrtV1 = "urn:schemas-microsoft-com:winrt.v1";
+
+          var root = new XElement(asmV1 + "assembly",
+              new XAttribute("manifestVersion", "1.0"),
+              new XAttribute(XNamespace.Xmlns + "asmv3", asmV3.NamespaceName),
+              new XAttribute(XNamespace.Xmlns + "winrtv1", winrtV1.NamespaceName));
+
+          if (IncludeDefaultTrustInfo)
+          {
+              root.Add(new XElement(asmV2 + "trustInfo",
+                  new XElement(asmV2 + "security",
+                      new XElement(asmV3 + "requestedPrivileges",
+                          new XElement(asmV3 + "requestedExecutionLevel",
+                              new XAttribute("level", "asInvoker"),
+                              new XAttribute("uiAccess", "false"))))));
+          }
+
+          foreach (var dllPath in dllOrder)
+          {
+              var fileEl = new XElement(asmV3 + "file", new XAttribute("name", dllPath));
+              if (RedirectDlls)
+              {
+                  fileEl.Add(new XAttribute("loadFrom", "%MICROSOFT_WINDOWSAPPRUNTIME_BASE_DIRECTORY%" + dllPath));
+              }
+
+              foreach (var entry in byDll[dllPath])
+              {
+                  fileEl.Add(new XElement(winrtV1 + "activatableClass",
+                      new XAttribute("name", entry.Key),
+                      new XAttribute("threadingModel", entry.Value)));
+              }
+
+              root.Add(fileEl);
+          }
+
+          var outDoc = new XDocument(new XDeclaration("1.0", "utf-8", "yes"), root);
+          var utf8NoBom = new UTF8Encoding(false);
+          string content;
+          using (var ms = new MemoryStream())
+          {
+              using (var writer = XmlWriter.Create(ms, new XmlWriterSettings
+              {
+                  Encoding = utf8NoBom,
+                  Indent = true,
+                  NewLineChars = "\r\n"
+              }))
+              {
+                  outDoc.Save(writer);
+              }
+              content = utf8NoBom.GetString(ms.ToArray());
+          }
+
+          var outDir = Path.GetDirectoryName(OutAppManifest);
+          if (!string.IsNullOrEmpty(outDir))
+          {
+              Directory.CreateDirectory(outDir);
+          }
+
+          if (!File.Exists(OutAppManifest) || !string.Equals(File.ReadAllText(OutAppManifest, utf8NoBom), content, StringComparison.Ordinal))
+          {
+              File.WriteAllText(OutAppManifest, content, utf8NoBom);
+          }
+        ]]>
+      </Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="_NSPrepareUnpackagedWinRTRegistration"
+          Condition="'$(WindowsPackageType)' == 'None' and Exists('$(MSBuildProjectDirectory)\Package.appxmanifest')">
+    <PropertyGroup>
+      <_NSHadWin32Manifest Condition="'$(Win32Manifest)' != ''">true</_NSHadWin32Manifest>
+      <_NSRawBaseAppManifest Condition="'$(Win32Manifest)' != ''">$(Win32Manifest)</_NSRawBaseAppManifest>
+      <_NSRawBaseAppManifest Condition="'$(_NSRawBaseAppManifest)' == ''">$(ApplicationManifest)</_NSRawBaseAppManifest>
+    </PropertyGroup>
+    <Error Condition="'$(_NSRawBaseAppManifest)' != '' and '$(_NSRawBaseAppManifest)' != 'False' and !Exists('$(_NSRawBaseAppManifest)')"
+           Text="Win32 manifest file '$(_NSRawBaseAppManifest)' could not be found." />
+    <PropertyGroup>
+      <_NSBaseAppManifestCombined Condition="'$(_NSRawBaseAppManifest)' != '' and '$(_NSRawBaseAppManifest)' != 'False'">$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(_NSRawBaseAppManifest)'))</_NSBaseAppManifestCombined>
+      <_NSBaseAppManifest Condition="'$(_NSBaseAppManifestCombined)' != ''">$([System.IO.Path]::GetFullPath('$(_NSBaseAppManifestCombined)'))</_NSBaseAppManifest>
+      <_NSWinRTManifest>$(IntermediateOutputPath)NativeScript.WinRT.manifest</_NSWinRTManifest>
+      <_NSWinRTStateFile>$(IntermediateOutputPath)NativeScript.WinRT.state</_NSWinRTStateFile>
+      <_NSWinRTInputsStamp>$(IntermediateOutputPath)NativeScript.WinRT.inputs.cache</_NSWinRTInputsStamp>
+      <_NSWinRTCompileStamp>$(IntermediateOutputPath)NativeScript.WinRT.compile.cache</_NSWinRTCompileStamp>
+      <_NSMergedAppManifest>$(IntermediateOutputPath)NativeScript.app.manifest</_NSMergedAppManifest>
+      <_NSWinRTRedirectDlls>false</_NSWinRTRedirectDlls>
+      <_NSWinRTRedirectDlls Condition="'$(PublishSingleFile)' == 'true' and '$(WindowsAppSDKSelfContained)' == 'true'">true</_NSWinRTRedirectDlls>
+      <_NSIncludeDefaultTrustInfo>false</_NSIncludeDefaultTrustInfo>
+      <_NSIncludeDefaultTrustInfo Condition="'$(_NSBaseAppManifest)' == ''">true</_NSIncludeDefaultTrustInfo>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <WriteLinesToFile File="$(_NSWinRTInputsStamp)"
+                      Lines="$(_NSBaseAppManifest)|$(UserApplicationManifest)|$(WindowsAppSDKSelfContained)|$(PublishSingleFile)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+    <ReadLinesFromFile File="$(_NSWinRTStateFile)" Condition="Exists('$(_NSWinRTStateFile)')">
+      <Output TaskParameter="Lines" PropertyName="_NSLastHasWinRTClasses" />
+    </ReadLinesFromFile>
+    <Delete Files="$(_NSWinRTStateFile)"
+            Condition="'$(_NSLastHasWinRTClasses)' == 'true' and !Exists('$(_NSWinRTManifest)')" />
+    <ItemGroup>
+      <FileWrites Include="$(_NSWinRTManifest);$(_NSWinRTStateFile);$(_NSWinRTInputsStamp);$(_NSWinRTCompileStamp);$(_NSMergedAppManifest)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_NSExtractUnpackagedWinRTManifest"
+          DependsOnTargets="_NSPrepareUnpackagedWinRTRegistration"
+          Inputs="$(MSBuildProjectDirectory)\Package.appxmanifest;$(_NSWinRTInputsStamp)"
+          Outputs="$(_NSWinRTStateFile)"
+          Condition="'$(WindowsPackageType)' == 'None' and Exists('$(MSBuildProjectDirectory)\Package.appxmanifest')">
+    <NSExtractWinRTManifest InAppxManifest="$(MSBuildProjectDirectory)\Package.appxmanifest"
+                            OutAppManifest="$(_NSWinRTManifest)"
+                            RedirectDlls="$(_NSWinRTRedirectDlls)"
+                            IncludeDefaultTrustInfo="$(_NSIncludeDefaultTrustInfo)">
+      <Output TaskParameter="HasActivatableClasses" PropertyName="_NSHasWinRTClasses" />
+    </NSExtractWinRTManifest>
+    <Delete Files="$(_NSMergedAppManifest)"
+            Condition="'$(_NSHasWinRTClasses)' != 'true' and Exists('$(_NSMergedAppManifest)')" />
+    <WriteLinesToFile File="$(_NSWinRTStateFile)"
+                      Lines="$(_NSHasWinRTClasses)"
+                      Overwrite="true" />
+  </Target>
+
+  <!-- Merges extracted WinRT SxS registrations with any existing Win32 manifest via mt.exe before
+       SetWin32ManifestProperties / CoreCompile so both Build and Publish embed the merged #1
+       manifest in the EXE. Incremental: skipped when inputs and configuration are unchanged. -->
+  <Target Name="NSUnpackagedWinRTRegistration"
+          AfterTargets="CreateWinRTRegistration"
+          BeforeTargets="_SetEmbeddedWin32ManifestProperties;SetWin32ManifestProperties;CoreCompile"
+          DependsOnTargets="_NSExtractUnpackagedWinRTManifest"
+          Inputs="$(_NSWinRTManifest);$(_NSWinRTInputsStamp);$(_NSBaseAppManifest)"
+          Outputs="$(_NSMergedAppManifest)"
+          Condition="'$(WindowsPackageType)' == 'None' and Exists('$(MSBuildProjectDirectory)\Package.appxmanifest')">
+    <Error Condition="Exists('$(_NSWinRTManifest)') and '$(ManifestTool)' != '' and !Exists('$(ManifestTool)')"
+           Text="ManifestTool was set to '$(ManifestTool)', which does not exist." />
+    <PropertyGroup Condition="Exists('$(_NSWinRTManifest)')">
+      <_NSWinSdkVerBinDir Condition="'$(WindowsSdkVerBinPath)' != ''">$([MSBuild]::EnsureTrailingSlash('$(WindowsSdkVerBinPath)'))</_NSWinSdkVerBinDir>
+      <_NSMtExe Condition="'$(ManifestTool)' != '' and Exists('$(ManifestTool)')">$(ManifestTool)</_NSMtExe>
+      <_NSMtExe Condition="'$(_NSMtExe)' == '' and '$(MicrosoftWindowsAppSDKPackageDir)' != '' and Exists('$(MicrosoftWindowsAppSDKPackageDir)tools\mt.exe')">$(MicrosoftWindowsAppSDKPackageDir)tools\mt.exe</_NSMtExe>
+      <_NSMtExe Condition="'$(_NSMtExe)' == '' and '$(WindowsSDKBuildToolsBinVersionedArchFolder)' != '' and Exists('$(WindowsSDKBuildToolsBinVersionedArchFolder)\mt.exe')">$(WindowsSDKBuildToolsBinVersionedArchFolder)\mt.exe</_NSMtExe>
+      <_NSMtExe Condition="'$(_NSMtExe)' == '' and '$(_NSWinSdkVerBinDir)' != '' and Exists('$(_NSWinSdkVerBinDir)x64\mt.exe')">$(_NSWinSdkVerBinDir)x64\mt.exe</_NSMtExe>
+      <_NSMtExe Condition="'$(_NSMtExe)' == '' and '$(_NSWinSdkVerBinDir)' != '' and Exists('$(_NSWinSdkVerBinDir)arm64\mt.exe')">$(_NSWinSdkVerBinDir)arm64\mt.exe</_NSMtExe>
+      <_NSMtExe Condition="'$(_NSMtExe)' == '' and '$(_NSWinSdkVerBinDir)' != '' and Exists('$(_NSWinSdkVerBinDir)x86\mt.exe')">$(_NSWinSdkVerBinDir)x86\mt.exe</_NSMtExe>
+      <_NSMtExe Condition="'$(_NSMtExe)' == '' and Exists('$(MSBuildProgramFiles32)\Windows Kits\10\bin\$(TargetPlatformVersion)\x64\mt.exe')">$(MSBuildProgramFiles32)\Windows Kits\10\bin\$(TargetPlatformVersion)\x64\mt.exe</_NSMtExe>
+      <_NSMtExe Condition="'$(_NSMtExe)' == '' and Exists('$(MSBuildProgramFiles32)\Windows Kits\10\bin\$(TargetPlatformVersion)\arm64\mt.exe')">$(MSBuildProgramFiles32)\Windows Kits\10\bin\$(TargetPlatformVersion)\arm64\mt.exe</_NSMtExe>
+      <_NSMtExe Condition="'$(_NSMtExe)' == '' and Exists('$(MSBuildProgramFiles32)\Windows Kits\10\bin\$(TargetPlatformVersion)\x86\mt.exe')">$(MSBuildProgramFiles32)\Windows Kits\10\bin\$(TargetPlatformVersion)\x86\mt.exe</_NSMtExe>
+    </PropertyGroup>
+    <Error Condition="Exists('$(_NSWinRTManifest)') and '$(_NSMtExe)' == ''"
+           Text="Could not locate mt.exe for unpackaged WinRT manifest registration. Ensure Microsoft.Windows.SDK.BuildTools or the Windows SDK is installed, or set ManifestTool." />
+    <ItemGroup Condition="Exists('$(_NSWinRTManifest)')">
+      <_NSMtMergeInputs Include="$(_NSBaseAppManifest)" Condition="'$(_NSBaseAppManifest)' != ''" />
+      <_NSMtMergeInputs Include="$(_NSWinRTManifest)" />
+    </ItemGroup>
+    <Exec Condition="Exists('$(_NSWinRTManifest)')"
+          Command="&quot;$(_NSMtExe)&quot; -nologo -manifest @(_NSMtMergeInputs->'&quot;%(Identity)&quot;', ' ') -out:&quot;$(_NSMergedAppManifest)&quot;"
+          WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <Touch Condition="Exists('$(_NSWinRTManifest)')" Files="$(_NSMergedAppManifest)" />
+  </Target>
+
+  <Target Name="_NSApplyUnpackagedApplicationManifest"
+          AfterTargets="NSUnpackagedWinRTRegistration"
+          Condition="'$(WindowsPackageType)' == 'None' and '$(_NSWinRTCompileStamp)' != ''">
+    <PropertyGroup>
+      <_NSHasMergedManifest>false</_NSHasMergedManifest>
+      <_NSHasMergedManifest Condition="'$(_NSMergedAppManifest)' != '' and Exists('$(_NSMergedAppManifest)')">true</_NSHasMergedManifest>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(_NSHasMergedManifest)' == 'true'">
+      <ApplicationManifest>$(_NSMergedAppManifest)</ApplicationManifest>
+      <Win32Manifest Condition="'$(_NSHadWin32Manifest)' == 'true'">$(_NSMergedAppManifest)</Win32Manifest>
+      <EmbeddedWin32Manifest Condition="'$(_NSHadWin32Manifest)' == 'true'">$(_NSMergedAppManifest)</EmbeddedWin32Manifest>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_NSWinRTCompileStamp)"
+                      Lines="$(_NSBaseAppManifest)|$(UserApplicationManifest)|$(WindowsAppSDKSelfContained)|$(PublishSingleFile)|$(_NSHasMergedManifest)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <CustomAdditionalCompileInputs Include="$(_NSWinRTCompileStamp)" />
+    </ItemGroup>
+  </Target>
+</Project>

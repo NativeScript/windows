@@ -81,7 +81,7 @@
   </Target>
 
   <ItemGroup>
-    <AppxManifest Include="Package.appxmanifest" />
+    <AppxManifest Include="Package.appxmanifest" Condition="'$(WindowsPackageType)' != 'None'" />
     <Content Include="Properties\Default.rd.xml" />
 
     <!-- App JS/resource files — copied to the output directory on every build -->
@@ -279,4 +279,8 @@
   <!-- App-level hook evaluated AFTER plugins, analogous to Android's App_Resources/Android/app.gradle.
        Place App_Resources\Windows\after-plugins.props to override or extend anything a plugin set. -->
   <Import Project="App_Resources\Windows\after-plugins.props" Condition="Exists('App_Resources\Windows\after-plugins.props')" />
+
+  <!-- Unpackaged (WindowsPackageType=None) SxS WinRT manifest registration, imported after all
+       app/plugin hooks so WindowsPackageType=None set in App_Resources or props is honored. -->
+  <Import Project="UnpackagedWinRT.targets" Condition="Exists('UnpackagedWinRT.targets')" />
 </Project>
