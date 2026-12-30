@@ -40,6 +40,11 @@ function toPromise(op) {
   if (op == null || (typeof op !== 'object' && typeof op !== 'function')) {
     return Promise.resolve(op);
   }
+  if (typeof op.__handle === 'number' && op.__isTask === true
+      && globalThis.NSWinRT && globalThis.NSWinRT.dotnet
+      && typeof globalThis.NSWinRT.dotnet.taskToPromise === 'function') {
+    return globalThis.NSWinRT.dotnet.taskToPromise(op);
+  }
   if (typeof op.then === 'function' && !('Completed' in op)) return op;
 
   const S = statusEnum();
