@@ -19,13 +19,6 @@ namespace NativeScriptHost
         private const int RPC_E_WRONG_THREAD = unchecked((int)0x8001010E);
         private static readonly UIntPtr SubclassId = new UIntPtr(0x4E535743); // "NSWC"
 
-        private static readonly NonClientRegionKind[] ManagedRegionKinds =
-        {
-            NonClientRegionKind.Caption,
-            NonClientRegionKind.Passthrough,
-            NonClientRegionKind.Maximize,
-        };
-
         private static readonly WindowChromeNative.SubclassProcDelegate SharedSubclassProc = WindowSubclassProc;
 
         private sealed class WindowChromeState
@@ -210,10 +203,12 @@ namespace NativeScriptHost
                 }
 
                 WindowChromeState existing = null;
+                var previous = DragRegions.Empty;
                 lock (StatesLock)
                 {
                     if (States.TryGetValue(hwnd, out existing))
                     {
+                        previous = existing.DragRegions;
                         existing.DragRegions = DragRegions.Empty;
                         existing.LastAppliedDpi = 0;
                     }
@@ -227,7 +222,7 @@ namespace NativeScriptHost
 
                 try
                 {
-                    ClearRegions(appWindow);
+                    ApplyRegions(appWindow, previous, DragRegions.Empty, 1);
                 }
                 catch (Exception ex) when (!IsWrongThread(ex))
                 {
@@ -270,9 +265,18 @@ namespace NativeScriptHost
 
             try
             {
+                var previous = DragRegions.Empty;
+                lock (StatesLock)
+                {
+                    if (States.TryGetValue(hwnd, out var current))
+                    {
+                        previous = current.DragRegions;
+                    }
+                }
+
                 if (regions.IsEmpty)
                 {
-                    ClearRegions(appWindow);
+                    ApplyRegions(appWindow, previous, regions, 1);
 
                     WindowChromeState existing = null;
                     lock (StatesLock)
@@ -300,7 +304,7 @@ namespace NativeScriptHost
 
                 var dpi = WindowChromeNative.GetDpiForWindow(hwnd);
                 var scale = dpi > 0 ? dpi / 96.0 : GetWindowScale(resolved);
-                ApplyRegions(appWindow, regions, scale);
+                ApplyRegions(appWindow, previous, regions, scale);
 
                 if (!TryGetOrCreateState(hwnd, resolved, appWindow, out var state))
                 {
@@ -521,21 +525,17 @@ namespace NativeScriptHost
             }
         }
 
-        private static void ClearRegions(AppWindow appWindow)
-        {
-            var ncp = InputNonClientPointerSource.GetForWindowId(appWindow.Id);
-            for (int i = 0; i < ManagedRegionKinds.Length; i++)
-            {
-                ncp.ClearRegionRects(ManagedRegionKinds[i]);
-            }
-        }
-
-        private static void ApplyRegions(AppWindow appWindow, DragRegions regions, double scale)
+        // The system sets a Maximize region for its own button, which Snap layouts need, so that
+        // region is only touched when the caller gives one or gave one before.
+        private static void ApplyRegions(AppWindow appWindow, DragRegions previous, DragRegions regions, double scale)
         {
             var ncp = InputNonClientPointerSource.GetForWindowId(appWindow.Id);
             ApplyRegion(ncp, NonClientRegionKind.Caption, WindowChromeNative.ScaleRects(regions.Caption, scale));
             ApplyRegion(ncp, NonClientRegionKind.Passthrough, WindowChromeNative.ScaleRects(regions.Passthrough, scale));
-            ApplyRegion(ncp, NonClientRegionKind.Maximize, WindowChromeNative.ScaleRects(regions.Maximize, scale));
+            if (regions.Maximize.Length > 0 || previous.Maximize.Length > 0)
+            {
+                ApplyRegion(ncp, NonClientRegionKind.Maximize, WindowChromeNative.ScaleRects(regions.Maximize, scale));
+            }
         }
 
         private static void ApplyRegion(InputNonClientPointerSource ncp, NonClientRegionKind kind, RectInt32[] rects)
@@ -660,7 +660,7 @@ namespace NativeScriptHost
                 var dpi = WindowChromeNative.GetDpiForWindow(state.Hwnd);
                 if (dpi > 0 && dpi != lastDpi)
                 {
-                    ApplyRegions(state.AppWindow, regions, dpi / 96.0);
+                    ApplyRegions(state.AppWindow, regions, regions, dpi / 96.0);
                     lock (StatesLock)
                     {
                         state.LastAppliedDpi = dpi;
@@ -803,7 +803,7 @@ namespace NativeScriptHost
                         {
                             var dpi = WindowChromeNative.GetDpiForWindow(hWnd);
                             var scale = dpi > 0 ? dpi / 96.0 : 1.0;
-                            ApplyRegions(state.AppWindow, regions, scale);
+                            ApplyRegions(state.AppWindow, regions, regions, scale);
                             if (dpi > 0)
                             {
                                 lock (StatesLock)
