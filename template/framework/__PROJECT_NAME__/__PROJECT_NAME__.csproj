@@ -308,6 +308,13 @@
        Place App_Resources\Windows\after-plugins.props to override or extend anything a plugin set. -->
   <Import Project="App_Resources\Windows\after-plugins.props" Condition="Exists('App_Resources\Windows\after-plugins.props')" />
 
+  <!-- Default PerMonitorV2 DPI manifest and app icon, evaluated after App_Resources/plugin hooks so
+       user overrides win and before UnpackagedWinRT.targets so SxS WinRT entries merge into it. -->
+  <PropertyGroup>
+    <ApplicationManifest Condition="'$(ApplicationManifest)' == '' and '$(Win32Manifest)' == '' and '$(NoWin32Manifest)' != 'true' and Exists('app.manifest')">app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="'$(ApplicationIcon)' == '' and Exists('Assets\icon.ico')">Assets\icon.ico</ApplicationIcon>
+  </PropertyGroup>
+
   <!-- Unpackaged (WindowsPackageType=None) SxS WinRT manifest registration, imported after all
        app/plugin hooks so WindowsPackageType=None set in App_Resources or props is honored. -->
   <Import Project="UnpackagedWinRT.targets" Condition="Exists('UnpackagedWinRT.targets')" />
