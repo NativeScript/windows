@@ -19,6 +19,13 @@ namespace __PROJECT_NAME__
         {
             ComWrappersSupport.InitializeComWrappers();
 
+#if DEBUG
+            // Keep this on the path that stays in this process, after any activation redirection.
+            // Only initial Main arguments can acknowledge a development launch.
+            if (!DevelopmentLaunch.AllowStartupAsync(args, TimeSpan.FromSeconds(15)).GetAwaiter().GetResult())
+                return;
+#endif
+
             Application.Start((_callbackParams) =>
             {
                 var dispatcherQueue = DispatcherQueue.GetForCurrentThread();
