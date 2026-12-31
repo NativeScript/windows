@@ -107,6 +107,7 @@ pub extern "C" fn runtime_deinit(_runtime: i64) {
     // The QuickJS runtime + env are process-lifetime (leaked, as a real host keeps them); nothing
     // per-call to free. Present for ABI parity with the classic runtime.
     HOST_ENV.with(|c| c.set(std::ptr::null_mut()));
+    host_abi::shutdown();
 }
 
 #[no_mangle]

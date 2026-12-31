@@ -9,11 +9,16 @@
 //! plain-value references are not supported by every engine's Node-API implementation, arrays are.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use napi::{sys, CallContext, Env, JsFunction, JsUnknown, NapiRaw, ValueType};
 
+use crate::alarm::Alarm;
 use crate::globals::console::write_console;
+use crate::napi_engine::event_loop;
+use crate::ui_dispatcher;
 
 struct Timer {
     id: u64,
@@ -56,6 +61,86 @@ thread_local! {
         next_id: 1,
         firing: None,
         firing_cleared: false,
+    });
+}
+
+static WAKES_HOST: AtomicBool = AtomicBool::new(false);
+static WAKER: OnceLock<Waker> = OnceLock::new();
+
+struct Waker {
+    due: Mutex<Option<Instant>>,
+    queued: AtomicBool,
+    alarm: Alarm,
+}
+
+impl Waker {
+    fn instance() -> &'static Waker {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        let waker = WAKER.get_or_init(|| Waker {
+            due: Mutex::new(None),
+            queued: AtomicBool::new(false),
+            alarm: Alarm::new(),
+        });
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("ns-timer-waker".into())
+                .spawn(|| waker.run());
+        });
+        waker
+    }
+
+    fn set_due(&self, due: Option<Instant>) {
+        let mut current = self.due.lock().unwrap_or_else(|e| e.into_inner());
+        if *current != due {
+            *current = due;
+            drop(current);
+            self.alarm.signal();
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+            let wait = due.map(|due| due.saturating_duration_since(Instant::now()));
+            if wait != Some(Duration::ZERO) {
+                drop(due);
+                self.alarm.wait(wait);
+                continue;
+            }
+            *due = None;
+            drop(due);
+            if !self.queued.swap(true, Ordering::AcqRel) && !ui_dispatcher::enqueue_on_ui_thread(run_from_waker) {
+                self.queued.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+pub fn set_wakes_host(wakes: bool) {
+    WAKES_HOST.store(wakes, Ordering::Release);
+}
+
+fn arm_waker() {
+    if WAKES_HOST.load(Ordering::Acquire) && ui_dispatcher::is_ui_thread() && ui_dispatcher::host_pumps_messages() {
+        Waker::instance().set_due(next_due());
+    }
+}
+
+fn run_from_waker() {
+    if let Some(waker) = WAKER.get() {
+        waker.queued.store(false, Ordering::Release);
+    }
+    let env = REGISTRY.with(|r| {
+        let reg = r.borrow();
+        reg.firing.is_none().then(|| reg.timers.first().map(|t| t.env)).flatten()
+    });
+    let Some(env) = env.filter(|_| WAKES_HOST.load(Ordering::Acquire)) else {
+        return;
+    };
+    let _ = std::panic::catch_unwind(|| {
+        event_loop::drain_microtasks();
+        run_due_timers(&unsafe { Env::from_raw(env) });
+        event_loop::drain_microtasks();
     });
 }
 
@@ -161,6 +246,7 @@ fn schedule(ctx: &CallContext, repeating: bool) -> napi::Result<f64> {
         });
         id
     });
+    arm_waker();
     Ok(id as f64)
 }
 
@@ -281,15 +367,15 @@ pub fn next_due() -> Option<Instant> {
 /// (the registry borrow is released around each call). Returns the next due instant, if any.
 /// Uncaught callback exceptions are reported to the console and never escape into the loop.
 pub fn run_due_timers(env: &Env) -> Option<Instant> {
+    let started = Instant::now();
     loop {
-        let now = Instant::now();
         let due = REGISTRY.with(|r| {
             let mut reg = r.borrow_mut();
             let idx = reg
                 .timers
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.due <= now)
+                .filter(|(_, t)| t.due <= started)
                 .min_by_key(|(_, t)| t.due)
                 .map(|(i, _)| i);
             idx.map(|i| {
@@ -310,13 +396,16 @@ pub fn run_due_timers(env: &Env) -> Option<Instant> {
             reg.firing_cleared = false;
             match timer.interval {
                 Some(iv) if !cleared => {
-                    timer.due = Instant::now() + iv;
+                    let now = Instant::now();
+                    let next = timer.due + iv;
+                    timer.due = if next > now { next } else { now + iv };
                     reg.timers.push(timer);
                 }
                 _ => unsafe { timer.release_refs() },
             }
         });
     }
+    arm_waker();
     next_due()
 }
 

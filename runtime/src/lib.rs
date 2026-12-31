@@ -62,6 +62,7 @@ mod struct_value;
 pub mod timers;
 #[cfg(feature = "classic")]
 mod type_description;
+mod alarm;
 pub mod ui_dispatcher;
 mod value;
 #[cfg(any(feature = "classic", feature = "napi_engine"))]
