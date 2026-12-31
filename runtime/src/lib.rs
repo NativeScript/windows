@@ -4440,6 +4440,9 @@ fn create_ns_ctor_instance_object<'a>(
                     extern "C" fn callback(callback: *const v8::FunctionCallbackInfo) {
                         let info = unsafe { &*callback };
 
+                        if crate::winrt_fast::call_lean(info) {
+                            return;
+                        }
                         v8::callback_scope!(unsafe scope, info);
                         let args = unsafe {
                             v8::FunctionCallbackArguments::from_function_callback_info(info)
@@ -4577,7 +4580,7 @@ fn create_ns_ctor_instance_object<'a>(
 
                     let getter_declaration_ext = v8::External::new(scope, getter_declaration as _);
 
-                    let getter = FunctionTemplate::builder(
+                    let getter = FunctionTemplate::builder_raw(crate::winrt_fast::lean_first(
                         |scope: &mut v8::PinScope<'_, '_>,
                          args: v8::FunctionCallbackArguments,
                          mut retval: v8::ReturnValue| {
@@ -4648,7 +4651,7 @@ fn create_ns_ctor_instance_object<'a>(
                             let v = return_value_from_kind(method.return_kind(), result, None, scope);
                             retval.set(v);
                         },
-                    )
+                    ))
                     .data(getter_declaration_ext.into());
                     let getter = match getter_overloads {
                         Some(overloads) => getter.build_fast(scope, overloads),
@@ -4669,7 +4672,7 @@ fn create_ns_ctor_instance_object<'a>(
                         let setter_declaration_ext =
                             v8::External::new(scope, setter_declaration as _);
 
-                        let setter_builder = FunctionTemplate::builder(
+                        let setter_builder = FunctionTemplate::builder_raw(crate::winrt_fast::lean_first(
                             |scope: &mut v8::PinScope<'_, '_>,
                              args: v8::FunctionCallbackArguments,
                              mut retval: v8::ReturnValue| {
@@ -4697,7 +4700,7 @@ fn create_ns_ctor_instance_object<'a>(
                                     scope.throw_exception(err);
                                 }
                             },
-                        )
+                        ))
                         .data(setter_declaration_ext.into());
                         setter = Some(match setter_overloads {
                             Some(overloads) => setter_builder.build_fast(scope, overloads),
@@ -7239,7 +7242,7 @@ fn create_ns_ctor_object<'a>(
                 let overloads = fast.as_ref().and_then(crate::winrt_fast::overloads);
                 unsafe { (**dec).fast = fast.map(std::rc::Rc::new) };
                 let ext = v8::External::new(scope, *dec as _);
-                let builder = v8::FunctionTemplate::builder(
+                let builder = v8::FunctionTemplate::builder_raw(crate::winrt_fast::lean_first(
                     |scope: &mut v8::PinScope<'_, '_>,
                      args: v8::FunctionCallbackArguments,
                      mut retval: v8::ReturnValue| {
@@ -7250,7 +7253,7 @@ fn create_ns_ctor_object<'a>(
                         }
                         call_static_method(scope, &args, &mut retval, dec);
                     },
-                )
+                ))
                 .data(ext.into());
                 match overloads {
                     Some(overloads) => builder.build_fast(scope, overloads),
