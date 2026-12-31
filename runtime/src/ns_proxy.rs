@@ -221,6 +221,46 @@ pub(crate) fn this_declaration_ffi(
     Some(ptr)
 }
 
+/// What `Object::wrap` attaches to a wrapper: its state, which `Object::unwrap` hands back without
+/// a handle or a scope. V8 frees this box with the wrapper. The state itself has to outlive the
+/// wrapper, and does: `wrapper_cache` frees it only once V8 has collected the wrapper.
+struct AttachedState(*const DeclarationFFI);
+
+// It holds no traced pointers.
+unsafe impl v8::cppgc::GarbageCollected for AttachedState {
+    fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
+
+    fn get_name(&self) -> &'static std::ffi::CStr {
+        c"WinRTWrapperState"
+    }
+}
+
+/// `wrap` and `unwrap` have to agree on it.
+const STATE_TAG: u16 = 1;
+
+/// Attaches the state of `object`, a new wrapper with an instance, for [`attached_state`].
+fn attach_state(scope: &mut v8::PinScope<'_, '_>, object: v8::Local<v8::Object>, state: *const DeclarationFFI) {
+    if let Some(heap) = scope.get_cpp_heap() {
+        let state = unsafe { v8::cppgc::make_garbage_collected(heap, AttachedState(state)) };
+        unsafe { v8::Object::wrap::<STATE_TAG, AttachedState>(scope, object, &state) };
+    }
+}
+
+/// The state [`attach_state`] attached to `object`, so of a wrapper with an instance; `None` for
+/// every other object.
+#[inline(always)]
+pub(crate) fn attached_state<'a>(
+    isolate: &mut v8::Isolate,
+    object: v8::Local<v8::Object>,
+) -> Option<&'a DeclarationFFI> {
+    // Only API objects have the slot `unwrap` reads.
+    if !object.is_api_wrapper() {
+        return None;
+    }
+    let state = unsafe { v8::Object::unwrap::<STATE_TAG, AttachedState>(isolate, object) }?;
+    Some(unsafe { &*state.as_ref().0 })
+}
+
 /// The wrapper state of a member callback's receiver, when `this` is a WinRT
 /// wrapper that carries a COM instance. The pointee lives at least as long as
 /// the wrapper, so it outlives the callback that received `this`.
@@ -229,6 +269,9 @@ pub(crate) fn this_wrapper<'a>(
     scope: &mut v8::PinScope<'_, '_>,
     this: v8::Local<v8::Object>,
 ) -> Option<&'a DeclarationFFI> {
+    if let Some(ffi) = attached_state(scope, this) {
+        return Some(ffi);
+    }
     let ptr = this_declaration_ffi(scope, this)?;
     let ffi = unsafe { &*ptr };
     ffi.instance.as_ref().map(|_| ffi)
@@ -608,6 +651,7 @@ pub(crate) fn finish_instance_object<'a>(
         }
     };
 
+    let has_instance = instance.is_some();
     let declaration_ffi = DeclarationFFI::new_with_instance(declaration, instance);
     // Internal field 0 owns the `DeclarationFFI` (and through it an AddRef'd IUnknown). Cached
     // wrappers keep it in their cache slot, which is freed once V8 collects the wrapper.
@@ -617,6 +661,9 @@ pub(crate) fn finish_instance_object<'a>(
     };
     let ext = v8::External::new(scope, declaration_ffi as _);
     object.set_internal_field(0, ext.into());
+    if has_instance {
+        attach_state(scope, object, declaration_ffi);
+    }
     // Internal field 1 (the side store) stays undefined until `SideStore::set` needs it, and
     // `handle` comes from the template accessor (`install_handle_accessor`).
 

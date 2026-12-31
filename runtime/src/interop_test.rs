@@ -2881,6 +2881,120 @@ fn class_property_accessors_run_fast_and_check_their_receiver() {
 }
 
 #[test]
+fn optimized_calls_pass_mixed_parameters_in_order() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const S = Windows.Storage.Streams;
+            const text = new Windows.Data.Xml.Dom.XmlDocument().CreateTextNode('');
+            const writer = new S.DataWriter();
+            writer.WriteBytes([1, 2, 3, 4, 5]);
+            const source = writer.DetachBuffer();
+            const letters = 'abcdefgh';
+            const edit = (at) => {
+                text.Data = letters;
+                text.InsertData(at, 'XY');    // number, string
+                text.DeleteData(at + 2, 3);   // number, number
+                text.ReplaceData(at, 2, '-'); // number, number, string
+                writer.WriteBuffer(source, 1, 3); // object, number, number
+                return text.Data;
+            };
+            // hot enough for the optimized code to take the fast API path
+            for (let i = 0; i < 20000; i++) {
+                const at = i % 5;
+                const want = letters.slice(0, at) + '-' + letters.slice(at + 3);
+                const got = edit(at);
+                if (got !== want) return `${got} instead of ${want}`;
+            }
+            if (writer.UnstoredBufferLength !== 60000) return `wrote ${writer.UnstoredBufferLength} bytes`;
+            const reader = S.DataReader.FromBuffer(writer.DetachBuffer());
+            for (let i = 0; i < 60000; i++) {
+                const byte = reader.ReadByte();
+                if (byte !== 2 + (i % 3)) return `byte ${i} is ${byte}`;
+            }
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
+fn calls_pass_strings_of_any_length() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const J = Windows.Data.Json;
+            const object = new J.JsonObject();
+            // up to 63 units go through a stack buffer, longer strings don't
+            const keys = [0, 1, 62, 63, 64, 65, 1000].map((n) => 'k'.repeat(n));
+            keys.push('é', '日本語', '😀', 'a\0b');
+            keys.forEach((key, i) => object.SetNamedValue(key, J.JsonValue.CreateNumberValue(i)));
+            for (let i = 0; i < 50000; i++) {
+                const at = i % keys.length;
+                const got = object.GetNamedNumber(keys[at]);
+                if (got !== at) return `key ${at} gave ${got}`;
+                if (object.HasKey(keys[at] + '!')) return `found key ${at} with a suffix`;
+            }
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
+fn optimized_calls_reject_a_wrong_number_type_like_unoptimized_ones() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const formatter = new Windows.Globalization.NumberFormatting.DecimalFormatter();
+            const rejects = (n) => { try { formatter.IntegerDigits = n; return false; } catch { return true; } };
+            // the numbers keep the loop hot, so its optimized code meets the strings
+            for (let i = 1; i <= 200000; i++) {
+                const wrong = i % 20000 === 0;
+                if (rejects(wrong ? '5' : 1 + (i & 3)) !== wrong) return `${wrong ? 'accepted a string' : 'rejected a number'} at ${i}`;
+            }
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
+fn wrapper_state_lasts_as_long_as_its_wrapper() {
+    let mut runtime = Runtime::new(".");
+    let result = runtime.eval_script_to_string(
+        r#"
+        (() => {
+            const J = Windows.Data.Json;
+            const object = new J.JsonObject();
+            const kept = [];
+            for (let round = 0; round < 8; round++) {
+                for (let i = 0; i < 2000; i++) {
+                    const value = J.JsonValue.CreateNumberValue(i);
+                    if (value.GetNumber() !== i) return `new value ${i} in round ${round}`;
+                    if (i % 40 === 0) kept.push([value, i]);
+                }
+                gc();
+                for (const [value, i] of kept) {
+                    if (value.GetNumber() !== i) return `kept value ${i} in round ${round}`;
+                    object.SetNamedValue('k', value);
+                    if (object.GetNamedNumber('k') !== i) return `kept argument ${i} in round ${round}`;
+                }
+            }
+            return 'ok';
+        })()
+        "#,
+    );
+    assert_eq!(result.as_deref(), Some("ok"));
+}
+
+#[test]
 fn class_wrappers_resolve_overload_public_names_and_keep_expandos() {
     let mut runtime = Runtime::new(".");
     let result = runtime.eval_script_to_string(
