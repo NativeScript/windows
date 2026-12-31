@@ -326,7 +326,7 @@ namespace __PROJECT_NAME__
                 e.Message ?? "Unhandled exception", report);
         }
 
-        // The V8 runtime pump (JS timers + microtask/promise continuations) must NOT run *inside*
+        // The V8 runtime pump (animation frames + microtask/promise continuations) must NOT run *inside*
         // CompositionTarget.Rendering: that callback executes within XAML's render walk, and the JS it
         // pumps frequently mutates the live XAML tree (e.g. setting Image.Source when an async image
         // load completes, or layout-invalidating writes from JS-driven animations). Mutating the tree
@@ -339,7 +339,7 @@ namespace __PROJECT_NAME__
         //   1. CompositionTarget.Rendering — fires at the display's true refresh rate (120/144/240Hz,
         //      NOT capped at 60) while the compositor is producing frames, so JS-driven animations stay
         //      smooth on high-refresh displays.
-        //   2. A low-frequency DispatcherQueueTimer heartbeat — keeps timers/promise continuations
+        //   2. A low-frequency DispatcherQueueTimer heartbeat — keeps promise continuations
         //      running even when Rendering stops firing (e.g. the window is minimised or fully occluded,
         //      so the compositor idles and stops raising Rendering). It stays quiet while frames arrive:
         //      a pump between frames would also run requestAnimationFrame callbacks off the vsync.

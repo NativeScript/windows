@@ -1,14 +1,15 @@
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use v8;
 
+use crate::alarm::Alarm;
 use crate::{ASYNC_PUMP_HOOK, DELEGATE_ISOLATE_PTR};
 
 struct CallbackInfo {
@@ -32,17 +33,57 @@ struct TimerRef {
     id: i32,
 }
 thread_local! {
-    // Per-thread channel used to receive fired timer ids targeted at this
-    // thread's runtime. This prevents one thread's pump from draining ids
+    // Per-thread channel used to receive fired timers targeted at this
+    // thread's runtime. This prevents one thread's pump from draining timers
     // intended for another thread when tests run in parallel.
-    static THREAD_TX_RX: RefCell<Option<(Sender<i32>, Receiver<i32>)>> = RefCell::new(None);
+    static THREAD_QUEUE: RefCell<Option<(TimerThread, Receiver<Fired>)>> = const { RefCell::new(None) };
+}
+
+struct Fired {
+    id: i32,
+    at: Instant,
+    queued: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct TimerThread {
+    tx: Sender<Fired>,
+    isolate: usize,
+    wake_queued: Arc<AtomicBool>,
+}
+
+impl TimerThread {
+    fn new(isolate: usize) -> (Self, Receiver<Fired>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                tx,
+                isolate,
+                wake_queued: Arc::new(AtomicBool::new(false)),
+            },
+            rx,
+        )
+    }
+
+    fn deliver(&self, fired: Fired) {
+        if self.tx.send(fired).is_err() || self.wake_queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let run = || {
+            let _ = std::panic::catch_unwind(pump);
+        };
+        if !crate::enqueue_on_js_thread(self.isolate as *mut v8::Isolate, run) {
+            self.wake_queued.store(false, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Clone)]
 struct TimerMeta {
     interval_ms: u64,
     repeats: bool,
-    dest: Sender<i32>,
+    dest: TimerThread,
+    queued: Arc<AtomicBool>,
 }
 
 struct SchedulerInner {
@@ -54,7 +95,7 @@ struct SchedulerInner {
 pub(crate) struct Scheduler {
     next_id: AtomicI32,
     inner: Mutex<SchedulerInner>,
-    cond: Condvar,
+    alarm: Alarm,
     // NOTE: the global tx/rx are removed in favor of per-thread receivers.
 }
 
@@ -71,7 +112,7 @@ impl Scheduler {
                         metas: HashMap::new(),
                         deleted: HashSet::new(),
                     }),
-                    cond: Condvar::new(),
+                    alarm: Alarm::new(),
                 });
 
                 // Spawn scheduler thread
@@ -92,7 +133,9 @@ impl Scheduler {
         loop {
             let mut guard = self.inner.lock();
             while guard.timers.is_empty() {
-                self.cond.wait(&mut guard);
+                drop(guard);
+                self.alarm.wait(None);
+                guard = self.inner.lock();
             }
 
             // Re-check in a loop to handle multiple timers becoming due
@@ -103,7 +146,9 @@ impl Scheduler {
                 let now = Instant::now();
                 if guard.timers[0].due > now {
                     let wait_dur = guard.timers[0].due - now;
-                    let _timeout_res = self.cond.wait_for(&mut guard, wait_dur);
+                    drop(guard);
+                    self.alarm.wait(Some(wait_dur));
+                    guard = self.inner.lock();
                     continue;
                 }
 
@@ -121,14 +166,20 @@ impl Scheduler {
                 };
                 drop(guard);
 
-                // Send the fired id to the originating thread via the stored
-                // destination sender so only the correct thread's pump will
-                // receive and handle it.
-                let _ = meta.dest.send(id);
+                // Only the originating thread's pump receives and handles it.
+                if !meta.queued.swap(true, Ordering::AcqRel) {
+                    meta.dest.deliver(Fired {
+                        id,
+                        at: now,
+                        queued: meta.queued.clone(),
+                    });
+                }
 
                 // Reschedule if repeating
                 if meta.repeats {
-                    let new_due = tr.due + Duration::from_millis(meta.interval_ms);
+                    let interval = Duration::from_millis(meta.interval_ms.max(1));
+                    let next = tr.due + interval;
+                    let new_due = if next > now { next } else { now + interval };
                     let mut g = self.inner.lock();
                     // insert keeping sorted order (binary search)
                     let idx = match g.timers.binary_search_by(|r| r.due.cmp(&new_due)) {
@@ -146,7 +197,7 @@ impl Scheduler {
         }
     }
 
-    fn add_timer(&self, id: i32, due: Instant, interval_ms: u64, repeats: bool, dest: Sender<i32>) {
+    fn add_timer(&self, id: i32, due: Instant, interval_ms: u64, repeats: bool, dest: TimerThread) {
         let mut guard = self.inner.lock();
         guard.metas.insert(
             id,
@@ -154,6 +205,7 @@ impl Scheduler {
                 interval_ms,
                 repeats,
                 dest,
+                queued: Arc::new(AtomicBool::new(false)),
             },
         );
         let idx = match guard.timers.binary_search_by(|r| r.due.cmp(&due)) {
@@ -161,8 +213,10 @@ impl Scheduler {
             Err(i) => i,
         };
         guard.timers.insert(idx, TimerRef { due, id });
-        // wake scheduler thread
-        self.cond.notify_one();
+        drop(guard);
+        if idx == 0 {
+            self.alarm.signal();
+        }
     }
 
     fn clear_timer(&self, id: i32) {
@@ -267,25 +321,20 @@ pub fn pump() {
         return;
     }
 
-    // Pump only this thread's receiver so we handle fired timers that
-    // belong to this runtime. The receiver is stored in THREAD_TX_RX.
-    loop {
-        let maybe_id = THREAD_TX_RX.with(|cell| {
-            let opt = cell.borrow();
-            if let Some((_, rx)) = &*opt {
-                match rx.try_recv() {
-                    Ok(id) => Some(id),
-                    Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => None,
-                }
-            } else {
-                None
-            }
-        });
+    THREAD_QUEUE.with(|cell| {
+        if let Some((thread, _)) = &*cell.borrow() {
+            thread.wake_queued.store(false, Ordering::Release);
+        }
+    });
 
-        match maybe_id {
-            Some(id) => invoke_callback_by_id(id),
-            None => break,
+    let started = Instant::now();
+    loop {
+        let fired = THREAD_QUEUE.with(|cell| cell.borrow().as_ref().and_then(|(_, rx)| rx.try_recv().ok()));
+        let Some(fired) = fired else { break };
+        fired.queued.store(false, Ordering::Release);
+        invoke_callback_by_id(fired.id);
+        if fired.at > started {
+            break;
         }
     }
 }
@@ -374,17 +423,16 @@ fn handle_set_timer_common(
 
     let due = Instant::now() + Duration::from_millis(delay);
 
-    // Ensure this thread has a sender/receiver pair and use the sender as
-    // destination for fired timer ids targeted at this runtime.
-    let tx = THREAD_TX_RX.with(|cell| {
-        if cell.borrow().is_none() {
-            let (t, r) = mpsc::channel::<i32>();
-            cell.borrow_mut().replace((t, r));
+    let isolate = DELEGATE_ISOLATE_PTR.with(|c| c.get()) as usize;
+    let thread = THREAD_QUEUE.with(|cell| {
+        let mut queue = cell.borrow_mut();
+        if queue.as_ref().is_none_or(|(thread, _)| thread.isolate != isolate) {
+            *queue = Some(TimerThread::new(isolate));
         }
-        cell.borrow().as_ref().unwrap().0.clone()
+        queue.as_ref().unwrap().0.clone()
     });
 
-    sched.add_timer(id, due, delay, repeatable, tx);
+    sched.add_timer(id, due, delay, repeatable, thread);
 
     retval.set_int32(id);
 }
@@ -422,7 +470,6 @@ pub(crate) fn handle_ns_clear_interval(
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
-    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
     use std::time::Instant;
@@ -433,16 +480,18 @@ mod tests {
     fn thread_local_delivery_targets_correct_receiver() {
         let sched = Scheduler::instance();
 
-        let (tx1, rx1) = mpsc::channel::<i32>();
-        let (tx2, rx2) = mpsc::channel::<i32>();
+        let (tx1, rx1) = TimerThread::new(0);
+        let (tx2, rx2) = TimerThread::new(0);
 
         let h1 = thread::spawn(move || {
             rx1.recv_timeout(Duration::from_secs(1))
                 .expect("thread 1 did not receive id")
+                .id
         });
         let h2 = thread::spawn(move || {
             rx2.recv_timeout(Duration::from_secs(1))
                 .expect("thread 2 did not receive id")
+                .id
         });
 
         // Allocate two ids from the scheduler's counter
@@ -462,6 +511,37 @@ mod tests {
         assert_eq!(got2, id2);
     }
 
+    #[test]
+    fn intervals_are_finer_than_the_system_clock() {
+        let sched = Scheduler::instance();
+        let (thread, rx) = TimerThread::new(0);
+        let id = sched.next_id.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        sched.add_timer(id, started, 4, true, thread);
+        let mut last = started;
+        let mut gaps = Vec::new();
+        for _ in 0..50 {
+            let fired = rx.recv_timeout(Duration::from_secs(1)).expect("the interval stopped");
+            fired.queued.store(false, Ordering::Release);
+            gaps.push(last.elapsed());
+            last = Instant::now();
+        }
+        sched.clear_timer(id);
+        gaps.sort();
+        assert!(gaps[gaps.len() / 2] < Duration::from_millis(8), "{gaps:?}");
+    }
+
+    #[test]
+    fn a_late_interval_skips_ticks() {
+        let sched = Scheduler::instance();
+        let (thread, rx) = TimerThread::new(0);
+        let id = sched.next_id.fetch_add(1, Ordering::Relaxed);
+        sched.add_timer(id, Instant::now(), 2, true, thread);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(rx.try_iter().count(), 1);
+        sched.clear_timer(id);
+    }
+
     // Stress test: multiple threads each receive many timers targeted at
     // their own sender. Verifies scalability and that no receiver steals
     // another thread's fired ids under load.
@@ -473,17 +553,17 @@ mod tests {
         let timers_per_thread = 50usize;
         let timeout = Duration::from_secs(10);
 
-        let mut txs: Vec<Sender<i32>> = Vec::new();
+        let mut txs: Vec<TimerThread> = Vec::new();
         let mut handles = Vec::new();
 
         // spawn threads that will receive their expected number of ids
         for _ in 0..num_threads {
-            let (tx, rx) = mpsc::channel::<i32>();
+            let (tx, rx) = TimerThread::new(0);
             txs.push(tx.clone());
             let h = thread::spawn(move || {
                 let mut got = Vec::with_capacity(timers_per_thread);
                 for _ in 0..timers_per_thread {
-                    let id = rx.recv_timeout(timeout).expect("didn't receive id");
+                    let id = rx.recv_timeout(timeout).expect("didn't receive id").id;
                     got.push(id);
                 }
                 got

@@ -62,6 +62,7 @@ mod struct_value;
 pub mod timers;
 #[cfg(feature = "classic")]
 mod type_description;
+mod alarm;
 pub mod ui_dispatcher;
 mod value;
 #[cfg(any(feature = "classic", feature = "napi_engine"))]
@@ -419,6 +420,17 @@ pub(crate) fn post_to_js_thread(owner: *mut v8::Isolate, f: impl FnOnce() + Send
     }
     ui_dispatcher::post_to_ui_thread(f);
     true
+}
+
+#[cfg(feature = "classic")]
+pub(crate) fn enqueue_on_js_thread(owner: *mut v8::Isolate, f: impl FnOnce() + Send + 'static) -> bool {
+    if !is_live_isolate(owner) {
+        return false;
+    }
+    if worker_threads::is_worker_isolate(owner as usize) {
+        return worker_threads::post_to_worker(owner as usize, f);
+    }
+    ui_dispatcher::enqueue_on_ui_thread(f)
 }
 
 /// The isolates of the runtimes alive in this process (the UI thread's and each worker's). A

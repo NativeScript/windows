@@ -15,7 +15,7 @@
 
 use napi::Env;
 
-use crate::napi_engine::{event_loop, globals, invoke, module_natives, ns_proxy};
+use crate::napi_engine::{event_loop, globals, invoke, module_natives, ns_proxy, timers};
 
 /// Initializes the WinRT runtime on an already-created `napi_env`:
 ///   1. initialize the WinRT apartment (idempotent),
@@ -52,7 +52,12 @@ pub fn initialize_runtime(env: &Env, app_root: &str) -> napi::Result<()> {
     global.set_named_property("NativeScript", nativescript_ns)?;
     event_loop::install_loop_natives(env)?;
     module_natives::install_module_natives(env, app_root)?;
+    timers::set_wakes_host(true);
     Ok(())
+}
+
+pub fn shutdown() {
+    timers::set_wakes_host(false);
 }
 
 /// Drive one turn of the event loop (timers, WinRT async completions, microtasks). WinUI 3 hosts
