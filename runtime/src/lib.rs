@@ -9407,6 +9407,9 @@ impl Drop for Runtime {
         // A queued drain work item may never run once the host's dispatcher
         // stops; reset so a future Runtime on this thread can schedule drains.
         MICROTASK_DRAIN_QUEUED.with(|cell| cell.set(false));
+        // This thread's activation factories: released at thread exit instead, they would outlive the
+        // apartment that `RoUninitialize` closes below.
+        ACTIVATION_FACTORY_CACHE.with(|cache| cache.borrow_mut().clear());
         if self.winrt_initialized {
             // Signal backing-store deleters (e.g. zero-copy IBuffer ArrayBuffers)
             // to skip COM Release once the isolate is disposed below: that runs
