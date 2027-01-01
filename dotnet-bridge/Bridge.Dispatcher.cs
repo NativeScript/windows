@@ -332,6 +332,7 @@ public static partial class Bridge
 
     internal static void DispatchOnUIThread(Action action)
     {
+        if (TryUIContextInvoke(action)) return;
         if (TryCoreApplicationInvoke(action)) return;
         if (TryDispatcherQueueInvoke(action)) return;
         if (TryWpfDispatcherInvoke(action)) return;

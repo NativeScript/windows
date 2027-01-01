@@ -22,6 +22,7 @@ url = "2"
 form_urlencoded = "1"
 metadata = { path = "../metadata" }
 runtime-binding-gen = { path = "../runtime-binding-gen" }
+dotnet-interop = { path = "../dotnet-interop" }
 parking_lot = "0.12"
 libc = "0.2"
 # Node-API backend (napi_engine feature). Off by default so the rusty_v8 build is unaffected.
@@ -79,7 +80,7 @@ default = ["classic"]
 # The classic engine: WinRT interop written against rusty_v8, which `nativescript.dll` is built on.
 # The napi engine packages turn default features off, so they don't compile or link V8.
 classic = ["dep:v8", "dep:napi-v8-shim"]
-napi_engine = ["dep:napi"]
+napi_engine = ["dep:napi", "dotnet-interop/napi"]
 # ES modules for napi engines without a native module loader (QuickJS, Hermes, JSC): modules are
 # transformed to async functions and run by a JS module runner (napi_engine::module_runner).
 module_runner = ["napi_engine", "dep:oxc", "dep:oxc_transformer_plugins"]

@@ -141,7 +141,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 #[cfg(feature = "classic")]
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, OnceLock};
@@ -186,7 +186,8 @@ thread_local!(pub(crate) static MICROTASK_DRAIN_QUEUED: Cell<bool> = Cell::new(f
 // Thread-local because V8 globals must be accessed on the isolate's thread.
 #[cfg(feature = "classic")]
 thread_local!(pub(crate) static DOTNET_JS_CALLBACKS: RefCell<HashMap<i32, v8::Global<v8::Function>>> = RefCell::new(HashMap::new()));
-pub(crate) static DOTNET_NEXT_CB_ID: AtomicI32 = AtomicI32::new(1);
+#[cfg(feature = "classic")]
+pub(crate) use dotnet_interop::NEXT_CALLBACK_ID as DOTNET_NEXT_CB_ID;
 // JS callbacks that should be removed after a single invocation (oneshot).
 thread_local!(pub(crate) static DOTNET_ONESHOT_JS_CALLBACKS: RefCell<HashSet<i32>> = RefCell::new(HashSet::new()));
 
@@ -1722,7 +1723,7 @@ fn dotnet_proxy_native_ptr(
                     "{{\"assembly\":null,\"typeName\":\"NativeScriptBridge.Bridge\",\"method\":\"GetNativePtrForHandle\",\"args\":[{}]}}",
                     id
                 );
-                if let Ok(resp) = crate::dotnet::call_dotnet(&req) {
+                if let Ok(resp) = dotnet_interop::call_json(&req) {
                     let trimmed = resp.trim();
                     if !trimmed.is_empty() && trimmed != "null" {
                         if let Ok(n) = trimmed.parse::<i64>() {

@@ -18,7 +18,7 @@ public static class MarshalingFixtures
     public static DateTime Epoch() => new(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
     public static int YearOf(DateTime value) => value.Year;
     public static double HoursOf(DateTimeOffset value) => value.UtcDateTime.Hour;
-    public static int GuidVersion(Guid value) => value.Version;
+    public static int GuidVersion(Guid value) => value.ToByteArray()[7] >> 4;
 }
 
 [Collection("Bridge")]
@@ -124,7 +124,7 @@ public sealed class MarshalingTests : IDisposable
     [Fact]
     public void CollectionHelpers_ReadOnlyAndEnumerables()
     {
-        IReadOnlyList<string> readOnly = new[] { "a" }.AsReadOnly();
+        IReadOnlyList<string> readOnly = Array.AsReadOnly(new[] { "a" });
         Assert.Equal(7, Bridge.CollectionKind(readOnly));
         Assert.Equal("a", Bridge.ItemAt(readOnly, 0));
         Assert.Equal(1, Bridge.CollectionKind(Enumerable.Range(0, 3).Select(i => i)));
@@ -215,7 +215,7 @@ public sealed class MarshalingTests : IDisposable
         foreach (var item in items) { w.WriteByte(0x05); w.WriteString16(item); }
     }
 
-    private static DispatchResult Static(string type, string method, Action<BinWriter>? args, int argCount = 1)
+    private static DispatchResult Static(string type, string method, PacketWriter? args, int argCount = 1)
     {
         var buf = new ArrayBufferWriter<byte>(64);
         var w = new BinWriter(buf);

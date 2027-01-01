@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
 #[cfg(feature = "classic")]
-use crate::dotnet::call_dotnet;
+use dotnet_interop::call_json as call_dotnet;
 use crate::error::*;
 #[cfg(feature = "classic")]
 use crate::DeclarationFFI;

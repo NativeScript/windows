@@ -9,7 +9,8 @@ The workspace is split into the main runtime pieces:
 - `runtime` - V8-based JavaScript runtime and WinRT interop.
 - `runtime-binding-gen` - runtime-phase binding metadata support.
 - `nativescript` - native library entry point used by template/demo apps.
-- `dotnet-bridge` - .NET/C# dispatch bridge.
+- `dotnet-bridge` - .NET/C# dispatch bridge. Builds for .NET 9, or for .NET 6 with `-p:BridgeFramework=net6.0`.
+- `dotnet-interop` - the runtime's side of `dotnet-bridge`. Doesn't depend on Windows, so other runtimes can use it.
 - `sbg` - static binding generator. js -> cs
 - `devtools` / `runtime-devtools` - debugging and developer tooling.
 

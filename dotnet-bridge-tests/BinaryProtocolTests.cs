@@ -375,6 +375,7 @@ public sealed class BinaryProtocolTests : IDisposable
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public void DispatchBin_WinRtRef_PassedAsObjectParam_ReceivesNonNull()
     {
+        if (!OperatingSystem.IsWindows()) return;
         var managed = new System.Text.StringBuilder("winrt-rcw-test");
         var pUnk = IntPtr.Zero;
         try
@@ -430,7 +431,7 @@ public sealed class BinaryProtocolTests : IDisposable
     private static BinReader Reader(params byte[] bytes) =>
         new BinReader(bytes.AsSpan());
 
-    private static byte[] BuildPacket(Action<BinWriter> build)
+    private static byte[] BuildPacket(PacketWriter build)
     {
         var buf = new ArrayBufferWriter<byte>(64);
         var w   = new BinWriter(buf);

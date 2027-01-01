@@ -1,0 +1,12 @@
+[package]
+name = "dotnet-interop"
+version = "0.1.0"
+edition = "2021"
+description = "JavaScript access to .NET through dotnet-bridge, for any OS that runs .NET"
+
+[dependencies]
+napi = { version = "2", default-features = false, features = ["napi8"], optional = true }
+
+[features]
+# `NSWinRT.dotnet` over Node-API
+napi = ["dep:napi"]

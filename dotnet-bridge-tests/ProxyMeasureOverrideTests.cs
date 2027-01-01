@@ -101,7 +101,7 @@ public sealed class ProxyMeasureOverrideTests : IDisposable
         Bridge.Dispatch(new InvokeRequest(null, null, "__release", handle, null));
     }
 
-    private static byte[] BuildPacket(Action<BinWriter> build)
+    private static byte[] BuildPacket(PacketWriter build)
     {
         var buf = new ArrayBufferWriter<byte>(64);
         var w   = new BinWriter(buf);

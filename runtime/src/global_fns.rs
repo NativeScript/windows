@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::type_description::build_runtime_type_descriptor;
-use crate::dotnet::{bin_write_str16, bin_write_str32};
+use dotnet_interop::{write_str16 as bin_write_str16, write_str32 as bin_write_str32};
 use crate::{normalize_js_path, proxy_manifests, throw_js_error, try_resolve_with_known_extensions, ASYNC_PUMP_HOOK};
 use std::ffi::c_void;
 
@@ -1855,7 +1855,7 @@ const HELPER_SOURCE: &str = concat!(r#"
             globalThis.NSWinRT = globalThis.NSWinRT || {};
             globalThis.NSWinRT.interop = globalThis.NSWinRT.interop || globalThis.interop;
 
-"#, include_str!("js/interop_array.js"), "\n", include_str!("js/dotnet_subclass.js"), r#"
+"#, include_str!("js/interop_array.js"), "\n", include_str!("../../dotnet-interop/src/js/dotnet_subclass.js"), r#"
 
             function asDelegate(handler) {
                 if (typeof handler === 'function') {
@@ -2268,7 +2268,7 @@ const HELPER_SOURCE: &str = concat!(r#"
             globalThis.URLPattern = URLPattern;
         })();
 
-"#, include_str!("js/dotnet.js"), "\n", include_str!("js/events.js"), "\n",
+"#, include_str!("../../dotnet-interop/src/js/dotnet.js"), "\n", include_str!("js/events.js"), "\n",
 include_str!("js/crypto.js"), r#"
 
         (function () {
@@ -2738,7 +2738,7 @@ pub(crate) fn handle_dotnet_invoke(
         return;
     };
     let json = json_v.to_rust_string_lossy(scope);
-    match crate::dotnet::call_dotnet(&json) {
+    match dotnet_interop::call_json(&json) {
         Ok(result) => {
             if let Some(s) = v8::String::new(scope, &result) {
                 retval.set(s.into());
@@ -2836,7 +2836,7 @@ pub(crate) fn handle_dotnet_invoke_binary(
     }
 
     release_collected_js_callbacks();
-    match crate::dotnet::call_dotnet_binary_with(&req, |response| bin_read_response(scope, response)) {
+    match dotnet_interop::call_binary_with(&req, |response| bin_read_response(scope, response)) {
         Ok(Ok(v8_val)) => retval.set(v8_val),
         Ok(Err(exception)) => {
             scope.throw_exception(exception);
@@ -2996,7 +2996,7 @@ unsafe fn write_callback_response(bytes: &[u8], resp_ptr: *mut *mut u8, resp_len
 /// Drops the JS functions whose managed delegates the .NET GC has collected. The release queue is
 /// process-wide; a function that belongs to another JS thread (a worker's) is dropped there.
 pub(crate) fn release_collected_js_callbacks() {
-    let released = crate::dotnet::take_released_js_callbacks();
+    let released = dotnet_interop::take_released_js_callbacks();
     if released.is_empty() {
         return;
     }
@@ -3107,7 +3107,7 @@ pub(crate) fn handle_dotnet_create_delegate(
     bin_write_str16(&mut req, type_name.as_bytes());
     req.extend_from_slice(&cb_id.to_le_bytes());
 
-    match crate::dotnet::call_dotnet_binary(&req) {
+    match dotnet_interop::call_binary(&req) {
         Ok(response) => match bin_read_response(scope, &response) {
             Ok(v) => retval.set(v),
             Err(exception) => {
@@ -3223,7 +3223,7 @@ pub(crate) fn handle_dotnet_create_js_subclass(
     }
 
     release_collected_js_callbacks();
-    match crate::dotnet::call_dotnet_binary(&req) {
+    match dotnet_interop::call_binary(&req) {
         Ok(response) => match bin_read_response(scope, &response) {
             Ok(v) => retval.set(v),
             Err(exception) => {
@@ -3297,7 +3297,7 @@ pub(crate) fn handle_dotnet_await_task(
     req.push(0x03u8);
     req.extend_from_slice(&reject_id.to_le_bytes());
 
-    if let Err(e) = crate::dotnet::call_dotnet_binary(&req) {
+    if let Err(e) = dotnet_interop::call_binary(&req) {
         crate::DOTNET_JS_CALLBACKS.with(|m| {
             let mut map = m.borrow_mut();
             map.remove(&resolve_id);

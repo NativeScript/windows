@@ -20,7 +20,8 @@ use napi::{
 use windows::core::{IUnknown, Interface, GUID, HSTRING};
 use windows::Foundation::PropertyValue;
 
-use crate::dotnet::call_dotnet;
+use dotnet_interop::call_json as call_dotnet;
+pub(crate) use dotnet_interop::napi::{as_unknown, js_to_rust_string};
 use crate::error::{type_error, AnyError};
 use crate::value::{
     parse_guid_str, NativeType, NativeValue, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, OUT_PARAM_MARKER,
@@ -45,12 +46,6 @@ fn require_number(v: &JsUnknown, msg: &'static str) -> Result<f64, AnyError> {
     n.get_double().map_err(|e| type_error(e.to_string()))
 }
 
-/// Wrap any napi value type back into a `JsUnknown` handle (napi-rs has no blanket
-/// `into_unknown`, so go through the raw env+value pointers we already hold).
-#[inline]
-pub(crate) fn as_unknown<T: NapiRaw>(env: &Env, v: T) -> JsUnknown {
-    unsafe { JsUnknown::from_raw_unchecked(env.raw(), v.raw()) }
-}
 
 // 
 
@@ -495,21 +490,6 @@ fn hstring_from_js_value(env: &Env, v: &JsUnknown) -> HSTRING {
     }
 }
 
-/// ToString coercion to a Rust String, mirroring `to_rust_string_lossy`.
-#[inline]
-pub(crate) fn js_to_rust_string(env: &Env, v: &JsUnknown) -> String {
-    match dup(env, v).coerce_to_string() {
-        Ok(s) => s
-            .into_utf8()
-            .ok()
-            .and_then(|u| u.as_str().ok().map(|s| s.to_owned()))
-            .unwrap_or_default(),
-        Err(_) => {
-            clear_pending_exception(env);
-            String::new()
-        }
-    }
-}
 
 /// Read a JS value as i64, accepting Number or BigInt. i64 struct fields (DateTime.UniversalTime)
 /// exceed 2^53, so callers pass a BigInt for full precision.
