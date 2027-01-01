@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Linq;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -63,6 +65,13 @@ public sealed class EmbeddingTests : IDisposable
         Assert.Equal("boom", e.Message);
     }
 
+    [Fact]
+    public void PlatformAssemblyNames_AcceptsPrecompiledAssemblies()
+    {
+        var paths = string.Join(Path.PathSeparator, Path.Combine("fw", "Tizen.NUI.ni.dll"), Path.Combine("fw", "System.Runtime.dll"));
+        Assert.Equal(new[] { "System.Runtime", "Tizen.NUI" }, Bridge.PlatformAssemblyNames(paths).OrderBy(n => n, StringComparer.Ordinal));
+    }
+
     [Theory]
     [InlineData("System.Net.Mail.MailAddress", "System.Net.Mail")]
     [InlineData("System.Formats.Asn1.AsnReader", "System.Formats.Asn1")]
@@ -80,7 +89,7 @@ public sealed class EmbeddingTests : IDisposable
         Assert.NotEqual(IntPtr.Zero, entry.RegisterJsCallbackRelease);
 
         // Static call 0x02: System.Math.Max(3, 7)
-        var w = new System.IO.MemoryStream();
+        var w = new MemoryStream();
         void Str(string s)
         {
             w.Write(BitConverter.GetBytes((ushort)s.Length));

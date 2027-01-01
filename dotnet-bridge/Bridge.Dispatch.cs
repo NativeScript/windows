@@ -683,10 +683,14 @@ public static partial class Bridge
     }
 
     private static readonly Lazy<HashSet<string>> s_platformAssemblies = new(() =>
-        ((AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string) ?? "")
-            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+        PlatformAssemblyNames((AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string) ?? ""));
+
+    internal static HashSet<string> PlatformAssemblyNames(string paths) =>
+        paths.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
             .Select(p => Path.GetFileNameWithoutExtension(p)!)
-            .ToHashSet(StringComparer.Ordinal));
+            // Tizen lists precompiled assemblies: Tizen.NUI.ni.dll
+            .Select(name => name.EndsWith(".ni", StringComparison.Ordinal) ? name[..^3] : name)
+            .ToHashSet(StringComparer.Ordinal);
 
     // Framework assemblies nothing has loaded yet, which aren't in the app's folder when the system
     // provides the framework: they are named after their namespace or a parent of it.
