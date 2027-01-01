@@ -34,6 +34,9 @@ pub trait JsHost: Sync {
     fn run_on_ui_thread_sync(&self, f: Box<dyn FnOnce() + Send + '_>) -> bool;
     /// An error a JS callback threw.
     fn report_error(&self, message: String);
+    /// .NET called a JS function, which may have left microtasks. Not needed where the event loop
+    /// runs them every turn.
+    fn callback_finished(&self) {}
     /// A function without parameters whose body is `source`.
     fn compile(&self, env: &Env, source: &str) -> napi::Result<JsFunction>;
     /// The COM object behind a WinRT wrapper, borrowed from it.
@@ -1245,6 +1248,7 @@ unsafe extern "C" fn napi_invoke_dotnet_js_callback(
     })();
 
     let _ = sys::napi_close_handle_scope(env_raw, scope);
+    host().callback_finished();
 
     respond(&out_buf, resp_ptr, resp_len);
 }
