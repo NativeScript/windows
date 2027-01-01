@@ -181,7 +181,9 @@ public static partial class Bridge
     private sealed class TieredInvoker(Type type, MethodInfo mi, ParameterInfo[] parameters)
     {
         private const int CompileAfter = 32;
+#if NET8_0_OR_GREATER
         private readonly MethodInvoker _invoker = MethodInvoker.Create(mi);
+#endif
         private Func<object?, object?[], object?>? _compiled;
         private int _calls;
 
@@ -193,7 +195,11 @@ public static partial class Bridge
                 _compiled = CompileInvoker(type, mi, parameters);
             try
             {
+#if NET8_0_OR_GREATER
                 return _invoker.Invoke(target, new Span<object?>(args, 0, parameters.Length));
+#else
+                return mi.Invoke(target, args.Length == parameters.Length ? args : args[..parameters.Length]);
+#endif
             }
             catch (TargetInvocationException tie) when (tie.InnerException is not null)
             {
@@ -672,7 +678,36 @@ public static partial class Bridge
             catch { }
         }
 
-        return ResolveTypeFromKnownAssemblies(typeName!, lastDot, shortName, assemblyName);
+        return ResolveTypeFromKnownAssemblies(typeName!, lastDot, shortName, assemblyName)
+            ?? ResolveTypeFromPlatform(typeName!, lastDot);
+    }
+
+    private static readonly Lazy<HashSet<string>> s_platformAssemblies = new(() =>
+        PlatformAssemblyNames((AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string) ?? ""));
+
+    internal static HashSet<string> PlatformAssemblyNames(string paths) =>
+        paths.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(p => Path.GetFileNameWithoutExtension(p)!)
+            // Tizen lists precompiled assemblies: Tizen.NUI.ni.dll
+            .Select(name => name.EndsWith(".ni", StringComparison.Ordinal) ? name[..^3] : name)
+            .ToHashSet(StringComparer.Ordinal);
+
+    // Framework assemblies nothing has loaded yet, which aren't in the app's folder when the system
+    // provides the framework: they are named after their namespace or a parent of it.
+    private static Type? ResolveTypeFromPlatform(string typeName, int lastDot)
+    {
+        if (typeName.IndexOf('[') >= 0) return null;
+        for (var end = lastDot; end > 0; end = typeName.LastIndexOf('.', end - 1))
+        {
+            var name = typeName[..end];
+            if (!s_platformAssemblies.Value.Contains(name)) continue;
+            try
+            {
+                if (Assembly.Load(name).GetType(typeName) is { } t) return t;
+            }
+            catch { }
+        }
+        return null;
     }
 
     private static MethodInfo? FindMethodCore(Type type, string name, int argCount, BindingFlags flags)

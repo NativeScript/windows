@@ -397,7 +397,11 @@ public static partial class Bridge
         try
         {
             var iidLocal = s_iidIInspectable;
+#if NET8_0_OR_GREATER
             var hr = Marshal.QueryInterface(iunknown, in iidLocal, out var inspectable);
+#else
+            var hr = Marshal.QueryInterface(iunknown, ref iidLocal, out var inspectable);
+#endif
             if (hr == 0 && inspectable != IntPtr.Zero)
             {
                 Marshal.Release(iunknown);

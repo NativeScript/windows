@@ -133,7 +133,7 @@ public sealed class OverloadSelectionTests : IDisposable
         Assert.Equal("", NameCache.Get(ReadOnlySpan<byte>.Empty));
     }
 
-    private static DispatchResult Static(string type, string method, Action<BinWriter> args, int argCount = 1)
+    private static DispatchResult Static(string type, string method, PacketWriter args, int argCount = 1)
     {
         var buf = new ArrayBufferWriter<byte>(64);
         var w = new BinWriter(buf);

@@ -167,7 +167,7 @@ public sealed class InteropTests : IDisposable
         Assert.Equal(9007199254740993L, BitConverter.ToInt64(buf.WrittenSpan[1..]));
 
         var small = Static(Fixtures, "Echo", w => { w.WriteByte(0x10); w.WriteI64(5); });
-        buf.ResetWrittenCount();
+        buf.Clear();
         small.WriteAsBin(buf);
         Assert.Equal(0x04, buf.WrittenSpan[0]);
     }
@@ -222,7 +222,7 @@ public sealed class InteropTests : IDisposable
         w.WriteBytes(data);
     }
 
-    private static DispatchResult Static(string type, string method, Action<BinWriter>? args, int argCount = 1)
+    private static DispatchResult Static(string type, string method, PacketWriter? args, int argCount = 1)
     {
         var buf = new ArrayBufferWriter<byte>(64);
         var w = new BinWriter(buf);
@@ -259,7 +259,7 @@ public sealed class InteropTests : IDisposable
         return Bridge.DispatchBin(ref r);
     }
 
-    private static DispatchResult Instance(int handle, string method, Action<BinWriter>? args, int argCount = 1)
+    private static DispatchResult Instance(int handle, string method, PacketWriter? args, int argCount = 1)
     {
         var buf = new ArrayBufferWriter<byte>(64);
         var w = new BinWriter(buf);

@@ -1,5 +1,5 @@
 // JS subclasses of .NET and WinRT classes (extend, @NativeClass, NSWinRT.proxy).
-// Shared by both engines: global_fns.rs HELPER_SOURCE (classic) and napi_engine/dotnet.rs.
+// Shared by both engines: global_fns.rs HELPER_SOURCE (classic) and napi.rs.
 // Runs inside the caller's function scope, so its vars stay private.
 
 var proxyExtensions = [];

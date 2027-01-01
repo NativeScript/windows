@@ -1,5 +1,5 @@
 // NSWinRT.dotnet: .NET objects, namespaces and delegates as JS values.
-// Shared by both engines: global_fns.rs HELPER_SOURCE (classic) and napi_engine/dotnet.rs.
+// Shared by both engines: global_fns.rs HELPER_SOURCE (classic) and napi.rs.
 
 // Requires the dotnet-bridge project to be published into
 //   <app-root>/dotnet-bridge/publish/DotNetBridge.dll

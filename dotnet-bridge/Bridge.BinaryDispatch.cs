@@ -14,6 +14,15 @@ public static partial class Bridge
     [ThreadStatic]
     private static ArrayBufferWriter<byte>? t_responseWriter;
 
+    private static void ResetWritten(ArrayBufferWriter<byte> buffer)
+    {
+#if NET8_0_OR_GREATER
+        buffer.ResetWrittenCount();
+#else
+        buffer.Clear();
+#endif
+    }
+
     [UnmanagedCallersOnly(EntryPoint = "InvokeBinary",
         CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     public static unsafe int InvokeBinary(
@@ -25,7 +34,7 @@ public static partial class Bridge
             var r   = new BinReader(new ReadOnlySpan<byte>(requestPtr, requestLen));
             var res = DispatchBin(ref r);
             var buf = t_responseWriter ??= new ArrayBufferWriter<byte>(256);
-            buf.ResetWrittenCount();
+            ResetWritten(buf);
             res.WriteAsBin(buf);
             WriteResponse(buf.WrittenSpan, responsePtr, responseLenPtr);
         }

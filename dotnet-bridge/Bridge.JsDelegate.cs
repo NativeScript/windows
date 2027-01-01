@@ -149,7 +149,7 @@ public static partial class Bridge
         var buf = reuse ? (t_callbackRequest ??= new ArrayBufferWriter<byte>(128)) : new ArrayBufferWriter<byte>(64);
         if (reuse)
         {
-            buf.ResetWrittenCount();
+            ResetWritten(buf);
             t_callbackRequestInUse = true;
         }
         byte* respPtr = null;

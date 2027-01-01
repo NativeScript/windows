@@ -1,23 +1,14 @@
 /// BCL / arbitrary .NET hosting via the .NET hostfxr API.
 ///
-/// On first call to `try_init_dotnet` the runtime locates hostfxr.dll,
-/// initialises a CLR context from the bridge project's runtimeconfig.json,
-/// loads DotNetBridge.dll, and binds function pointers to the two exported
-/// entry points:
-///
-///   `ns_dotnet_invoke(request_ptr, request_len, &response_ptr, &response_len) -> i32`
-///   `ns_dotnet_free(ptr)`
-///
-/// The bridge uses UTF-8 throughout: request is a raw UTF-8 byte slice (no
-/// allocation on the Rust side), and the response is a UTF-8 byte buffer
-/// freed via `ns_dotnet_free`.  This eliminates the UTF-16 encode/decode
-/// round-trip that the original char* ABI required.
+/// On the first call into .NET the runtime locates hostfxr.dll, initialises a CLR context from the
+/// bridge project's runtimeconfig.json, loads DotNetBridge.dll, and binds its entry points.
+/// The calls themselves are in the `dotnet-interop` crate.
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use dotnet_interop::{EntryPoints, Platform};
 use windows::core::{HRESULT, PCSTR, PCWSTR};
-use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 
 /// Mode for initializing .NET host. Controlled by `NS_DOTNET_MODE` env var.
@@ -68,69 +59,22 @@ type FnLoadAsmAndGetFnPtr = unsafe extern "C" fn(
     delegate: *mut *mut c_void,
 ) -> i32;
 
-// Switching from char* (UTF-16) to byte* (UTF-8) eliminates:
-//   • encode_utf16().collect() → Vec<u16> on every call
-//   • String::from_utf16_lossy on every response
-// The bridge uses JsonSerializer.Deserialize(ReadOnlySpan<byte>) and
-// JsonSerializer.SerializeToUtf8Bytes(), both of which are zero-copy on the
-// managed side.
-
-type FnBridgeInvoke = unsafe extern "C" fn(
-    request_ptr: *const u8,
-    request_len: i32,
-    response_ptr: *mut *mut u8,
-    response_len: *mut i32,
-) -> i32;
-
-// Binary ABI: same signature, different entry point and wire format.
-type FnBridgeInvokeBinary = unsafe extern "C" fn(
-    request_ptr: *const u8,
-    request_len: i32,
-    response_ptr: *mut *mut u8,
-    response_len: *mut i32,
-) -> i32;
-
-type FnBridgeFree = unsafe extern "C" fn(ptr: *mut u8);
-
-// RegisterJsCallback: C# stores this pointer so managed delegates can call
-// back into V8.  Signature: (callback_id, args_ptr, args_len, &resp_ptr, &resp_len) -> void
-pub(crate) type FnJsCallback = unsafe extern "C" fn(i32, *const u8, i32, *mut *mut u8, *mut i32);
-type FnRegisterJsCallback = unsafe extern "C" fn(callback: FnJsCallback) -> i32;
-/// Called by the bridge (from the GC finalizer thread) when the managed delegate wrapping a JS
-/// function has been collected, so the runtime can drop its reference to the function.
-pub(crate) type FnReleaseJsCallback = unsafe extern "C" fn(i32);
-type FnRegisterJsCallbackRelease = unsafe extern "C" fn(release: FnReleaseJsCallback) -> i32;
-
-struct DotNetHost {
-    _hostfxr: HMODULE,
-    invoke: FnBridgeInvoke,
-    invoke_binary: FnBridgeInvokeBinary,
-    free: FnBridgeFree,
-    register_js_callback: FnRegisterJsCallback,
-    /// Absent in bridges published before JS functions could be passed as delegates.
-    register_js_callback_release: Option<FnRegisterJsCallbackRelease>,
-}
-
-// SAFETY: only ever accessed from the main JS/UI thread.
-unsafe impl Send for DotNetHost {}
-unsafe impl Sync for DotNetHost {}
-
-static DOTNET_HOST: OnceLock<Result<DotNetHost, String>> = OnceLock::new();
 static DOTNET_APP_ROOT: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn set_app_root(app_root: &str) {
+    init();
     let _ = DOTNET_APP_ROOT.get_or_init(|| app_root.to_string());
 }
 
-// Which callback fires when a managed delegate/task/UI-thread hop calls back into JS. The
-// rusty_v8 engine never registers one explicitly, so it falls back to the classic
-// `global_fns::invoke_dotnet_js_callback` (isolate found via `DELEGATE_ISOLATE_PTR`). A napi
-// engine registers `napi_engine::dotnet`'s own callback during bring-up, before any JS can reach
-// `ensure_dotnet_initialized` — see `napi_engine::dotnet::install_dotnet`.
-static JS_CALLBACK_DISPATCHER: OnceLock<FnJsCallback> = OnceLock::new();
+static PLATFORM: Platform = Platform {
+    load: load_bridge,
+    describe_error: |code| crate::error::format_hresult_message(HRESULT(code)),
+    debug_output: crate::debug_output,
+};
 
-pub(crate) fn set_js_callback_dispatcher(cb: FnJsCallback) {
-    let _ = JS_CALLBACK_DISPATCHER.set(cb);
+/// Has to run before anything calls into .NET.
+pub(crate) fn init() {
+    dotnet_interop::set_platform(&PLATFORM);
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -189,7 +133,7 @@ fn scan_fxr_dir(dir: &PathBuf) -> Option<PathBuf> {
     })
 }
 
-fn build_host(bridge_dll: &str, runtime_config: &str) -> Result<DotNetHost, String> {
+fn build_host(bridge_dll: &str, runtime_config: &str) -> Result<EntryPoints, String> {
     // Prefer the hostfxr.dll that is already loaded into this process (e.g. when the
     // host is itself a .NET application such as the UWP toolbox).  Using a different
     // major-version hostfxr inside an already-hosted runtime causes InvalidArgFailure.
@@ -277,22 +221,16 @@ fn build_host(bridge_dll: &str, runtime_config: &str) -> Result<DotNetHost, Stri
         Ok(fn_out)
     };
 
-    let invoke: FnBridgeInvoke = unsafe { std::mem::transmute(bind("Invoke")?) };
-    let invoke_binary: FnBridgeInvokeBinary = unsafe { std::mem::transmute(bind("InvokeBinary")?) };
-    let free: FnBridgeFree = unsafe { std::mem::transmute(bind("Free")?) };
-    let register_js_callback: FnRegisterJsCallback =
-        unsafe { std::mem::transmute(bind("RegisterJsCallback")?) };
-    let register_js_callback_release: Option<FnRegisterJsCallbackRelease> =
-        bind("RegisterJsCallbackRelease").ok().map(|p| unsafe { std::mem::transmute(p) });
-
-    Ok(DotNetHost {
-        _hostfxr: hostfxr,
-        invoke,
-        invoke_binary,
-        free,
-        register_js_callback,
-        register_js_callback_release,
-    })
+    // SAFETY: the bridge's [UnmanagedCallersOnly] methods, with the signatures `EntryPoints` gives them
+    unsafe {
+        Ok(EntryPoints {
+            invoke: std::mem::transmute(bind("Invoke")?),
+            invoke_binary: std::mem::transmute(bind("InvokeBinary")?),
+            free: std::mem::transmute(bind("Free")?),
+            register_js_callback: std::mem::transmute(bind("RegisterJsCallback")?),
+            register_js_callback_release: bind("RegisterJsCallbackRelease").ok().map(|p| std::mem::transmute(p)),
+        })
+    }
 }
 
 // Search for the bridge DLL + runtimeconfig in a set of common locations.
@@ -346,196 +284,22 @@ fn find_bridge_and_config(app_root: &str) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-pub(crate) fn try_init_dotnet(app_root: &str) {
+fn load_bridge() -> Result<EntryPoints, String> {
+    // A napi engine has set its own in `napi_engine::dotnet::install_dotnet`, which stays.
+    #[cfg(feature = "classic")]
+    dotnet_interop::set_js_callback(crate::global_fns::invoke_dotnet_js_callback);
+
     // Respect NS_DOTNET_MODE so embedders can disable or choose out-of-proc.
-    let mode = get_dotnet_mode();
-    if mode == DotnetMode::Disabled {
-        // Dotnet disabled by env var; skip initialization.
-        let _ = DOTNET_HOST.get_or_init(|| Err("DotNet disabled via NS_DOTNET_MODE".to_string()));
-        return;
-    }
-
-    // Initializing .NET host (verbosity suppressed)
-
-    let res = DOTNET_HOST.get_or_init(|| {
-        match find_bridge_and_config(app_root) {
-                Some((bridge, config)) => {
-                build_host(&bridge.to_string_lossy(), &config.to_string_lossy())
-            }
-            None => Err(format!(
-                "DotNetBridge.dll and/or runtimeconfig not found under {} — run `dotnet publish` in dotnet-bridge/",
-                app_root
-            )),
-        }
-    });
-
-    let _ = res;
-}
-
-/// Ensure the DotNet host is initialised (lazy). Uses stored `DOTNET_APP_ROOT` or
-/// falls back to current directory when app root is not set.
-fn ensure_dotnet_initialized() {
-    if DOTNET_HOST.get().is_some() {
-        return;
+    if get_dotnet_mode() == DotnetMode::Disabled {
+        return Err("DotNet disabled via NS_DOTNET_MODE".to_string());
     }
     let app_root = DOTNET_APP_ROOT.get().map(|s| s.as_str()).unwrap_or(".");
-    try_init_dotnet(app_root);
-    // If initialisation succeeded, register the JS callback function so managed
-    // delegates can call back into V8. This is idempotent because init_js_callbacks
-    // is a no-op when the host isn't available.
-    if DOTNET_HOST.get().and_then(|r| r.as_ref().ok()).is_some() {
-        if let Some(dispatcher) = js_callback_dispatcher() {
-            init_js_callbacks(dispatcher);
-        }
+    match find_bridge_and_config(app_root) {
+        Some((bridge, config)) => build_host(&bridge.to_string_lossy(), &config.to_string_lossy()),
+        None => Err(format!(
+            "DotNetBridge.dll and/or runtimeconfig not found under {app_root} — run `dotnet publish` in dotnet-bridge/"
+        )),
     }
-}
-
-/// The dispatcher managed delegates call back into JS through: the one a napi engine registered
-/// (`set_js_callback_dispatcher`), else the classic engine's V8 dispatcher.
-fn js_callback_dispatcher() -> Option<FnJsCallback> {
-    #[cfg(feature = "classic")]
-    return Some(*JS_CALLBACK_DISPATCHER.get_or_init(|| crate::global_fns::invoke_dotnet_js_callback));
-    #[cfg(not(feature = "classic"))]
-    JS_CALLBACK_DISPATCHER.get().copied()
-}
-
-/// Calls the managed bridge with a JSON request string and returns the JSON
-/// response string.  Uses the UTF-8 ABI: request bytes are passed directly
-/// (`as_bytes()` — no allocation), response is decoded with
-/// `from_utf8_unchecked` (the bridge always outputs valid JSON UTF-8).
-pub(crate) fn call_dotnet(request_json: &str) -> Result<String, String> {
-    ensure_dotnet_initialized();
-    let host = DOTNET_HOST
-        .get()
-        .ok_or_else(|| "DotNet host not available".to_string())?
-        .as_ref()
-        .map_err(|e| e.clone())?;
-
-    // Zero-copy: borrow the str's bytes directly — no Vec<u16> allocation.
-    let bytes = request_json.as_bytes();
-    let mut resp_ptr: *mut u8 = std::ptr::null_mut();
-    let mut resp_len: i32 = 0;
-
-    let hr = unsafe {
-        (host.invoke)(
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            &mut resp_ptr,
-            &mut resp_len,
-        )
-    };
-    if hr < 0 {
-        let h = HRESULT(hr);
-        let os_msg = crate::error::format_hresult_message(h);
-        let msg = format!("DotNetBridge.Invoke: {}", os_msg);
-        crate::debug_output(&format!("[DOTNET] Invoke error: {}\n", msg));
-        return Err(msg);
-    }
-    if resp_ptr.is_null() || resp_len < 0 {
-        return Err("DotNetBridge.Invoke returned null/empty response".to_string());
-    }
-
-    let slice = unsafe { std::slice::from_raw_parts(resp_ptr, resp_len as usize) };
-    // SAFETY: the bridge serialises JSON which is always valid UTF-8.
-    let result = unsafe { std::str::from_utf8_unchecked(slice) }.to_owned();
-    unsafe { (host.free)(resp_ptr) };
-    // Trace pointer lookup calls to help debugging missing native ptrs.
-    if request_json.contains("GetNativePtrForHandle") {
-        // These request/response traces are very verbose — only emit when
-        // explicit verbose debugging is requested via `NS_DEBUG`.
-        if std::env::var("NS_DEBUG").is_ok() {
-            crate::debug_output(&format!(
-                "[DOTNET] request: {}\n[DOTNET] response: {}\n",
-                request_json, result
-            ));
-        }
-    }
-
-    Ok(result)
-}
-
-/// Registers the Rust V8 callback function with the managed bridge so that
-/// .NET delegates created via opcode 0x09 can call back into JavaScript.
-/// Must be called after `try_init_dotnet` succeeds.
-pub(crate) fn init_js_callbacks(callback: FnJsCallback) {
-    let host = match DOTNET_HOST.get() {
-        Some(Ok(h)) => h,
-        _ => return,
-    };
-    unsafe { (host.register_js_callback)(callback) };
-    if let Some(register_release) = host.register_js_callback_release {
-        unsafe { register_release(queue_js_callback_release) };
-    }
-}
-
-/// Callback ids whose managed delegate was garbage-collected, queued from the finalizer thread
-/// and dropped on the JS thread by [`take_released_js_callbacks`].
-static RELEASED_JS_CALLBACKS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-/// Whether `RELEASED_JS_CALLBACKS` may be non-empty (only changed under its lock), so the check
-/// made before every bridge call takes no lock when nothing was released.
-static RELEASED_JS_CALLBACKS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-unsafe extern "C" fn queue_js_callback_release(callback_id: i32) {
-    if let Ok(mut ids) = RELEASED_JS_CALLBACKS.lock() {
-        ids.push(callback_id);
-        RELEASED_JS_CALLBACKS_PENDING.store(true, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Callback ids released since the last call. Called on the JS thread, which owns the functions.
-pub(crate) fn take_released_js_callbacks() -> Vec<i32> {
-    if !RELEASED_JS_CALLBACKS_PENDING.load(std::sync::atomic::Ordering::Acquire) {
-        return Vec::new();
-    }
-    match RELEASED_JS_CALLBACKS.lock() {
-        Ok(mut ids) => {
-            RELEASED_JS_CALLBACKS_PENDING.store(false, std::sync::atomic::Ordering::Release);
-            std::mem::take(&mut *ids)
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Calls the managed bridge with a pre-built binary request packet and returns
-/// the raw binary response bytes.  No JSON involved on either side.
-pub(crate) fn call_dotnet_binary(request: &[u8]) -> Result<Vec<u8>, String> {
-    call_dotnet_binary_with(request, |response| response.to_vec())
-}
-
-/// [`call_dotnet_binary`] that hands the response to `read` in the bridge's own buffer (freed
-/// afterwards) instead of copying it out first.
-pub(crate) fn call_dotnet_binary_with<R>(request: &[u8], read: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
-    ensure_dotnet_initialized();
-    let host = DOTNET_HOST
-        .get()
-        .ok_or_else(|| "DotNet host not available".to_string())?
-        .as_ref()
-        .map_err(|e| e.clone())?;
-
-    let mut resp_ptr: *mut u8 = std::ptr::null_mut();
-    let mut resp_len: i32 = 0;
-
-    let hr = unsafe {
-        (host.invoke_binary)(
-            request.as_ptr(),
-            request.len() as i32,
-            &mut resp_ptr,
-            &mut resp_len,
-        )
-    };
-    if hr < 0 {
-        let h = HRESULT(hr);
-        let os_msg = crate::error::format_hresult_message(h);
-        return Err(format!("DotNetBridge.InvokeBinary: {}", os_msg));
-    }
-    if resp_ptr.is_null() || resp_len < 0 {
-        return Err("DotNetBridge.InvokeBinary returned null/empty response".to_string());
-    }
-
-    let slice = unsafe { std::slice::from_raw_parts(resp_ptr, resp_len as usize) };
-    let result = read(slice);
-    unsafe { (host.free)(resp_ptr) };
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -598,16 +362,4 @@ mod tests {
         let _ = std::fs::remove_file(found_cfg);
         let _ = std::fs::remove_dir_all(dir);
     }
-}
-
-/// Length-prefixed (u16) string for the bridge's tagged binary wire format.
-pub(crate) fn bin_write_str16(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-    buf.extend_from_slice(bytes);
-}
-
-/// Length-prefixed (u32) string for the bridge's tagged binary wire format.
-pub(crate) fn bin_write_str32(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    buf.extend_from_slice(bytes);
 }

@@ -318,6 +318,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dotnet-interop"
+version = "0.1.0"
+dependencies = [
+ "napi",
+]
+
+[[package]]
 name = "dragonbox_ecma"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1467,6 +1474,7 @@ dependencies = [
  "backtrace",
  "byteorder",
  "chrono",
+ "dotnet-interop",
  "form_urlencoded",
  "getrandom 0.2.17",
  "libc",
