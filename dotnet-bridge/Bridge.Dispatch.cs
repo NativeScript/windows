@@ -360,6 +360,16 @@ public static partial class Bridge
             : DispatchResult.Handle(id, info.TypeName);
     }
 
+    // The result of `new`, which has to be an object in JS. So a type JS has as a plain value
+    // (IntPtr, String, Decimal, Guid, an enum) stays a .NET object here.
+    private static DispatchResult BoxNew(object value)
+    {
+        var info = GetBoxInfo(value.GetType());
+        return info.Primitive || info.EnumUnderlying is not null
+            ? DispatchResult.Handle(HandleFor(value), info.TypeName)
+            : Box(value);
+    }
+
     // What Box needs to know about a returned value's type, worked out once per type rather than
     // by reflection on every call.
     internal sealed class BoxInfo
@@ -527,6 +537,9 @@ public static partial class Bridge
                     info.Indexer = i.GetProperty("Item");
         return info;
     });
+
+    /// The Type a .NET class passed as an argument stands for.
+    public static Type? TypeByName(string typeName) => ResolveType(null, typeName);
 
     /// `value instanceof SomeType` for a .NET object that was not constructed from JS.
     public static bool IsInstanceOf(object? value, string typeName)

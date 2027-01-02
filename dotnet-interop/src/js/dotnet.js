@@ -291,7 +291,21 @@
         // proxies a method result would be, rather than raw handles.
         if (typeof v === 'function' && typeof v.__dotnetType__ !== 'string' && typeof v.__handle !== 'number')
             return _callbackFor(v);
-        return v;
+        return typeof v === 'function' ? _typeObject(v) : v;
+    }
+
+    // A .NET class passed as an argument (`System.Array.CreateInstance(System.Int32, 4)`), or a JS
+    // class extending one, is its System.Type. Anything else, a namespace for one, goes as it is.
+    var _typeObjects = Object.create(null), _classTypes = new WeakMap();
+    function _typeObject(v) {
+        var path = v.__dotnetType__;
+        if (typeof path !== 'string') return v;
+        var type;
+        if (v !== _nsProxyCache[path]) {
+            if (!(type = _classTypes.get(v))) _classTypes.set(v, type = _typeOf(v));
+        } else if (!(type = _typeObjects[path]) && _typeKind(path))
+            type = _typeObjects[path] = _wrap(_bridgeCall('TypeByName', [path]));
+        return type ? { __handle: type.__handle } : v;
     }
 
     // The wrapper sent for a JS callback: one per function, so passing it again sends the same one.

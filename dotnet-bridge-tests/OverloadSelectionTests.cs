@@ -18,6 +18,14 @@ public static class OverloadFixtures
     public static string Narrow(short value) => "short";
 
     public static string Echo(string value) => value;
+
+    public static string Address(object value) => "object";
+    public static string Address(IntPtr value) => "IntPtr " + value;
+
+    public static string Number(int value) => "int";
+    public static string Number(IntPtr value) => "IntPtr";
+
+    public static string Unsigned(UIntPtr value) => value.ToString();
 }
 
 [Collection("Bridge")]
@@ -131,6 +139,87 @@ public sealed class OverloadSelectionTests : IDisposable
         Assert.Same(NameCache.Get(a), NameCache.Get(a));
         Assert.Equal("Größe", NameCache.Get(Encoding.UTF8.GetBytes("Größe")));
         Assert.Equal("", NameCache.Get(ReadOnlySpan<byte>.Empty));
+    }
+
+    [Fact]
+    public void Number_PicksIntPtrOverObject()
+    {
+        var small = Static("DotNetBridgeTests.OverloadFixtures", "Address", w => { w.WriteByte(0x03); w.WriteI32(4096); });
+        Assert.Equal("IntPtr 4096", small.PrimitiveValue());
+        var large = Static("DotNetBridgeTests.OverloadFixtures", "Address", w => { w.WriteByte(0x04); w.WriteF64(3e9); });
+        Assert.Equal("IntPtr 3000000000", large.PrimitiveValue());
+        var bigint = Static("DotNetBridgeTests.OverloadFixtures", "Address", w => { w.WriteByte(0x10); w.WriteI64(1L << 46); });
+        Assert.Equal("IntPtr " + (1L << 46), bigint.PrimitiveValue());
+    }
+
+    [Fact]
+    public void Number_ThatIsNoAddress_IsNotAnIntPtr()
+    {
+        var result = Static("DotNetBridgeTests.OverloadFixtures", "Address", w => { w.WriteByte(0x04); w.WriteF64(0.5); });
+        Assert.Equal("object", result.PrimitiveValue());
+    }
+
+    [Fact]
+    public void Number_PicksIntOverIntPtr()
+    {
+        var result = Static("DotNetBridgeTests.OverloadFixtures", "Number", w => { w.WriteByte(0x03); w.WriteI32(5); });
+        Assert.Equal("int", result.PrimitiveValue());
+    }
+
+    // A UIntPtr above long.MaxValue reaches JS as a negative number.
+    [Fact]
+    public void NegativeNumber_IsTheSameBitsAsUIntPtr()
+    {
+        var result = Static("DotNetBridgeTests.OverloadFixtures", "Unsigned", w => { w.WriteByte(0x10); w.WriteI64(-1); });
+        Assert.Equal(UIntPtr.MaxValue.ToString(), result.PrimitiveValue());
+    }
+
+    [Fact]
+    public void LargestULong_IsAnIntPtrToo()
+    {
+        var result = Static("DotNetBridgeTests.OverloadFixtures", "Address", w => { w.WriteByte(0x11); w.WriteI64(-1); });
+        Assert.Equal("IntPtr -1", result.PrimitiveValue());
+    }
+
+    [Fact]
+    public void Pointer_RoundTripsThroughMemory()
+    {
+        var memory = System.Runtime.InteropServices.Marshal.AllocHGlobal(8);
+        try
+        {
+            Static("System.Runtime.InteropServices.Marshal", "WriteInt32", w =>
+            {
+                w.WriteByte(0x10); w.WriteI64(memory.ToInt64());
+                w.WriteByte(0x03); w.WriteI32(4);
+                w.WriteByte(0x03); w.WriteI32(77);
+            }, argCount: 3);
+            Assert.Equal(77, System.Runtime.InteropServices.Marshal.ReadInt32(memory, 4));
+        }
+        finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(memory); }
+    }
+
+    // JS needs an object from `new`, also for the types it otherwise gets as plain values.
+    [Fact]
+    public void Constructor_OfAPlainValueType_ReturnsAnObject()
+    {
+        Assert.Equal(new IntPtr(4096), New("System.IntPtr", w => { w.WriteByte(0x03); w.WriteI32(4096); }, 1));
+        Assert.Equal("aaa", New("System.String", w => { w.WriteByte(0x05); w.WriteString16("a"); w.WriteByte(0x03); w.WriteI32(3); }, 2));
+        Assert.Equal(Guid.Empty, New("System.Guid", _ => { }, 0));
+        Assert.Equal(DayOfWeek.Sunday, New("System.DayOfWeek", _ => { }, 0));
+    }
+
+    private static object? New(string type, PacketWriter args, int argCount)
+    {
+        var buf = new ArrayBufferWriter<byte>(64);
+        var w = new BinWriter(buf);
+        w.WriteByte(0x03);
+        w.WriteString16(type);
+        w.WriteString16("");
+        w.WriteByte((byte)argCount);
+        args(w);
+        var r = new BinReader(buf.WrittenSpan);
+        Assert.True(Bridge.s_handles.TryGetValue(Bridge.DispatchBin(ref r).HandleId(), out var made));
+        return made;
     }
 
     private static DispatchResult Static(string type, string method, PacketWriter args, int argCount = 1)
