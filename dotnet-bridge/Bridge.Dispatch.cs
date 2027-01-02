@@ -65,7 +65,7 @@ public static partial class Bridge
                     $"No public constructor on {type.FullName} for {argElems.Length} args");
             // ConstructorInfo.Invoke validates args.Length == paramCount exactly — no pool.
             var ctorArgs = BuildArgsExact(argElems, entry.Parameters);
-            return Box(entry.Ctor.Invoke(ctorArgs));
+            return BoxNew(entry.Ctor.Invoke(ctorArgs));
         }
 
         var isStatic = target is null;
@@ -291,6 +291,12 @@ public static partial class Bridge
             s_handles.TryGetValue(h.GetInt32(), out var obj);
             return obj;
         }
+        var underlying = Nullable.GetUnderlyingType(targetType) ?? targetType;
+        if (IsPointerSized(underlying) && el.ValueKind == JsonValueKind.Number)
+        {
+            object number = el.TryGetInt64(out var l) ? l : el.TryGetUInt64(out var u) ? u : el.GetDouble();
+            return ToPointer(number, underlying) ?? number;
+        }
         return el.Deserialize(targetType, s_coerceOpts);
     }
 
@@ -360,8 +366,8 @@ public static partial class Bridge
             : DispatchResult.Handle(id, info.TypeName);
     }
 
-    // The result of `new`, which has to be an object in JS. So a type JS has as a plain value
-    // (IntPtr, String, Decimal, Guid, an enum) stays a .NET object here.
+    // `new` must return an object, so types JS usually gets as plain values (IntPtr, String,
+    // Decimal, Guid, enums) stay .NET objects.
     private static DispatchResult BoxNew(object value)
     {
         var info = GetBoxInfo(value.GetType());
@@ -538,7 +544,7 @@ public static partial class Bridge
         return info;
     });
 
-    /// The Type a .NET class passed as an argument stands for.
+    /// Finds the type of a .NET class passed as an argument.
     public static Type? TypeByName(string typeName) => ResolveType(null, typeName);
 
     /// `value instanceof SomeType` for a .NET object that was not constructed from JS.
