@@ -66,19 +66,30 @@ public sealed class EmbeddingTests : IDisposable
     }
 
     [Fact]
-    public void PlatformAssemblyNames_AcceptsPrecompiledAssemblies()
+    public void PlatformAssemblies_AcceptsPrecompiledAssemblies()
     {
         var paths = string.Join(Path.PathSeparator, Path.Combine("fw", "Tizen.NUI.ni.dll"), Path.Combine("fw", "System.Runtime.dll"));
-        Assert.Equal(new[] { "System.Runtime", "Tizen.NUI" }, Bridge.PlatformAssemblyNames(paths).OrderBy(n => n, StringComparer.Ordinal));
+        Assert.Equal(new[] { "System.Runtime", "Tizen.NUI" }, Bridge.PlatformAssemblies(paths).Keys.OrderBy(n => n, StringComparer.Ordinal));
     }
 
     [Theory]
     [InlineData("System.Net.Mail.MailAddress", "System.Net.Mail")]
     [InlineData("System.Formats.Asn1.AsnReader", "System.Formats.Asn1")]
+    [InlineData("System.IO.Compression.ZipFile", "System.IO.Compression.ZipFile")]
+    [InlineData("System.Net.NetworkInformation.Ping", "System.Net.Ping")]
+    [InlineData("System.Collections.Frozen.FrozenSet", "System.Collections.Immutable")]
     public void ResolveType_LoadsFrameworkAssemblies(string type, string assembly)
     {
         Assert.Equal(assembly, Bridge.ResolveType(null, type)?.Assembly.GetName().Name);
         Assert.Null(Bridge.ResolveType(null, type + "Missing"));
+    }
+
+    [Fact]
+    public void FindPlatformAssembly_SearchesRelatedAssemblies()
+    {
+        Assert.Equal("System.Collections.Immutable", Bridge.FindPlatformAssembly("System.Collections.Frozen.FrozenSet"));
+        Assert.Null(Bridge.FindPlatformAssembly("System.Collections.Frozen"));
+        Assert.Null(Bridge.FindPlatformAssembly("System.Uri"));
     }
 
     [Fact]
