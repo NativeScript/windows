@@ -52,6 +52,23 @@ public sealed class BridgeDispatchTests : IDisposable
         Release(result);
     }
 
+    [Theory]
+    [InlineData(4096L)]
+    [InlineData(-1L)]
+    public void Number_IsTakenAsIntPtr(long address)
+    {
+        var result = Bridge.Dispatch(MakeStatic("System.IntPtr", "Add", Json(address), Json(4)));
+        Assert.Equal(address + 4, result.PrimitiveValue());
+    }
+
+    [Fact]
+    public void Constructor_OfString_ReturnsHandle()
+    {
+        var result = Bridge.Dispatch(MakeStatic("System.String", ".ctor", Json("a"), Json(3)));
+        Assert.Equal(DispatchKind.Handle, result.Kind());
+        Release(result);
+    }
+
     [Fact]
     public void InstanceMethodCall_Append_ReturnsSelf()
     {

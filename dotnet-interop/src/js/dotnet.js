@@ -294,8 +294,8 @@
         return typeof v === 'function' ? _typeObject(v) : v;
     }
 
-    // A .NET class passed as an argument (`System.Array.CreateInstance(System.Int32, 4)`), or a JS
-    // class extending one, is its System.Type. Anything else, a namespace for one, goes as it is.
+    // Classes passed as arguments become their System.Type: `System.Array.CreateInstance(System.Int32, 4)`.
+    // This also works for JS classes that extend a .NET class. Namespaces are passed unchanged.
     var _typeObjects = Object.create(null), _classTypes = new WeakMap();
     function _typeObject(v) {
         var path = v.__dotnetType__;

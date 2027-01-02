@@ -544,14 +544,14 @@ public static partial class Bridge
 
     private static bool IsPointerSized(Type t) => t == typeof(IntPtr) || t == typeof(UIntPtr);
 
-    // An address, signed or not: a 32-bit process has IntPtrs above int.MaxValue, which read as negative.
+    // In a 32-bit process, addresses above int.MaxValue can arrive as negative numbers.
     private static bool FitsPointer(double v) => IntPtr.Size == 4
         ? v >= int.MinValue && v <= uint.MaxValue
         : v >= long.MinValue && v < 18446744073709551616.0;
 
     private static bool FitsPointer(ulong v) => IntPtr.Size == 8 || v <= uint.MaxValue;
 
-    // IntPtr and UIntPtr results reach JS as numbers, so numbers come back as them.
+    // JS gets pointers as numbers, and passes them back as numbers.
     private static object? ToPointer(object value, Type t)
     {
         long bits;

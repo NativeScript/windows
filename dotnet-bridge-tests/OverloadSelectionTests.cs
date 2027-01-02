@@ -166,7 +166,7 @@ public sealed class OverloadSelectionTests : IDisposable
         Assert.Equal("int", result.PrimitiveValue());
     }
 
-    // A UIntPtr above long.MaxValue reaches JS as a negative number.
+    // JS gets a UIntPtr above long.MaxValue as a negative number.
     [Fact]
     public void NegativeNumber_IsTheSameBitsAsUIntPtr()
     {
@@ -198,7 +198,7 @@ public sealed class OverloadSelectionTests : IDisposable
         finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(memory); }
     }
 
-    // JS needs an object from `new`, also for the types it otherwise gets as plain values.
+    // `new` must return an object, even for types JS usually gets as plain values.
     [Fact]
     public void Constructor_OfAPlainValueType_ReturnsAnObject()
     {
