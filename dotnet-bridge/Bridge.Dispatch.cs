@@ -599,13 +599,12 @@ public static partial class Bridge
     private static Type? ResolveTypeInAssembly(Assembly asm, string typeName, int lastDot, string shortName)
     {
         var t = asm.GetType(typeName);
-        if (t is not null) return t;
+        // Without a namespace, any type of that name will do. Listing all types is slow.
+        if (t is not null || lastDot >= 0) return t;
 
         foreach (var ty in asm.GetTypes())
         {
-            if (string.Equals(ty.FullName, typeName, StringComparison.Ordinal))
-                return ty;
-            if (lastDot < 0 && string.Equals(ty.Name, shortName, StringComparison.Ordinal))
+            if (string.Equals(ty.Name, shortName, StringComparison.Ordinal))
                 return ty;
         }
 
@@ -701,32 +700,80 @@ public static partial class Bridge
             ?? ResolveTypeFromPlatform(typeName!, lastDot);
     }
 
-    private static readonly Lazy<HashSet<string>> s_platformAssemblies = new(() =>
-        PlatformAssemblyNames((AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string) ?? ""));
+    private static readonly Lazy<Dictionary<string, string>> s_platformAssemblies = new(() =>
+        PlatformAssemblies((AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string) ?? ""));
 
-    internal static HashSet<string> PlatformAssemblyNames(string paths) =>
-        paths.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Select(p => Path.GetFileNameWithoutExtension(p)!)
+    // The paths of the framework's assemblies by name.
+    internal static Dictionary<string, string> PlatformAssemblies(string paths)
+    {
+        var assemblies = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var path in paths.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var name = Path.GetFileNameWithoutExtension(path);
             // Tizen lists precompiled assemblies: Tizen.NUI.ni.dll
-            .Select(name => name.EndsWith(".ni", StringComparison.Ordinal) ? name[..^3] : name)
-            .ToHashSet(StringComparer.Ordinal);
+            if (name.EndsWith(".ni", StringComparison.Ordinal)) name = name[..^3];
+            assemblies.TryAdd(name, path);
+        }
+        return assemblies;
+    }
 
     // Framework assemblies nothing has loaded yet, which aren't in the app's folder when the system
-    // provides the framework: they are named after their namespace or a parent of it.
+    // provides the framework. Most are named after the type, its namespace or a parent of it, and
+    // netstandard knows where most of .NET's own types are.
     private static Type? ResolveTypeFromPlatform(string typeName, int lastDot)
     {
-        if (typeName.IndexOf('[') >= 0) return null;
-        for (var end = lastDot; end > 0; end = typeName.LastIndexOf('.', end - 1))
+        if (lastDot <= 0 || typeName.IndexOf('[') >= 0) return null;
+        for (var end = typeName.Length; end > 0; end = typeName.LastIndexOf('.', end - 1))
         {
-            var name = typeName[..end];
-            if (!s_platformAssemblies.Value.Contains(name)) continue;
-            try
-            {
-                if (Assembly.Load(name).GetType(typeName) is { } t) return t;
-            }
-            catch { }
+            if (PlatformType(typeName[..end], typeName) is { } t) return t;
         }
-        return null;
+        return PlatformType("netstandard", typeName)
+            ?? (FindPlatformAssembly(typeName) is { } name ? PlatformType(name, typeName) : null);
+    }
+
+    private static Type? PlatformType(string assemblyName, string typeName)
+    {
+        if (!s_platformAssemblies.Value.ContainsKey(assemblyName)) return null;
+        try { return Assembly.Load(assemblyName).GetType(typeName); }
+        catch { return null; }
+    }
+
+    // Assembly names by type, for each `Tizen.Applications` or `System.Security` asked for.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Dictionary<string, string>> s_platformTypes = new();
+
+    // Tizen.Applications.Notifications.Notification is in Tizen.Applications.Notification. Looks in the
+    // assemblies that share the first two parts of the name, without loading them.
+    internal static string? FindPlatformAssembly(string typeName)
+    {
+        var second = typeName.IndexOf('.') + 1;
+        var end = second > 0 ? typeName.IndexOf('.', second) : -1;
+        if (end < 0) return null;
+        var types = s_platformTypes.GetOrAdd(typeName[..end], static prefix =>
+        {
+            var found = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (name, path) in s_platformAssemblies.Value)
+            {
+                if (!name.StartsWith(prefix, StringComparison.Ordinal) || name.Length > prefix.Length && name[prefix.Length] != '.') continue;
+                try { AddTypes(path, name, found); }
+                catch { }
+            }
+            return found;
+        });
+        return types.GetValueOrDefault(typeName);
+    }
+
+    private static void AddTypes(string file, string assemblyName, Dictionary<string, string> types)
+    {
+        using var stream = File.OpenRead(file);
+        using var pe = new System.Reflection.PortableExecutable.PEReader(stream);
+        if (!pe.HasMetadata) return;
+        var md = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+        foreach (var h in md.TypeDefinitions)
+        {
+            var type = md.GetTypeDefinition(h);
+            if ((type.Attributes & TypeAttributes.VisibilityMask) != TypeAttributes.Public) continue;
+            types.TryAdd($"{md.GetString(type.Namespace)}.{md.GetString(type.Name)}", assemblyName);
+        }
     }
 
     private static MethodInfo? FindMethodCore(Type type, string name, int argCount, BindingFlags flags)
