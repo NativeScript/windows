@@ -182,7 +182,7 @@ public static partial class Bridge
             if (ctors.Ctors.Length == 0 || SelectOverload(ctors.Parameters, args) < 0)
             {
                 // A struct's implicit parameterless constructor, or one with optional parameters.
-                if (args.Length == 0 && typeS.IsValueType) return Box(DefaultOf(typeS));
+                if (args.Length == 0 && typeS.IsValueType) return BoxNew(DefaultOf(typeS)!);
                 var ctorCall = new CallName(".ctor", false, null, null);
                 if (TryBindCall(SlowCandidates(typeS, ".ctor", BindingFlags.Public | BindingFlags.Instance), null, args, ctorCall, out var bound, out var boundArgs, out var info))
                     return InvokeBound(bound!, null, boundArgs!, info, ctorCall);
@@ -197,7 +197,7 @@ public static partial class Bridge
                     catch { /* fall back to the first constructor by arity below */ }
                 }
                 if (built is not null && ArgsFit(built, ctors.Parameters[best]))
-                    return Box(ctors.Ctors[best].Invoke(built));
+                    return BoxNew(ctors.Ctors[best].Invoke(built));
             }
             var entry = GetCachedCtor(typeS, args.Length);
             if (entry.Ctor is null || entry.Parameters.Length != args.Length)
@@ -205,7 +205,7 @@ public static partial class Bridge
                     $"No public ctor on {typeS.FullName} for {args.Length} args");
             // ConstructorInfo.Invoke requires exact arg count — build a precise array.
             var ctorArgs = BuildArgsBinExact(args, entry.Parameters);
-            return Box(entry.Ctor.Invoke(ctorArgs));
+            return BoxNew(entry.Ctor.Invoke(ctorArgs));
         }
 
         // op == 0x02: static call
@@ -410,6 +410,7 @@ public static partial class Bridge
                 if (p == typeof(float) || p == typeof(decimal)) return 7;
                 if (p.IsEnum) return 6;
                 if (IsIntegerType(p)) return FitsInteger(i, p) ? 4 : -1;
+                if (IsPointerSized(p)) return 3;
                 return p.IsInstanceOfType(arg) ? 2 : -1;
             case double d:
                 if (p == typeof(double)) return 10;
@@ -417,6 +418,7 @@ public static partial class Bridge
                 if (p == typeof(decimal)) return 7;
                 // Integral numbers that fit an int arrive as int; this is a larger one (3e9).
                 if (IsIntegerType(p)) return Math.Floor(d) == d && FitsInteger(d, p) ? 4 : -1;
+                if (IsPointerSized(p)) return Math.Floor(d) == d && FitsPointer(d) ? 3 : -1;
                 return p.IsInstanceOfType(arg) ? 2 : -1;
             case bool:
                 return p == typeof(bool) ? 10 : p.IsInstanceOfType(arg) ? 2 : -1;
@@ -451,6 +453,7 @@ public static partial class Bridge
                 if (p == typeof(float)) return 6;
                 if (p.IsEnum) return 5;
                 if (IsIntegerType(p)) return FitsInteger(l, p) ? 4 : -1;
+                if (IsPointerSized(p)) return FitsPointer(l) ? 3 : -1;
                 return p.IsInstanceOfType(arg) ? 2 : -1;
             case ulong u:
                 if (p == typeof(ulong)) return 10;
@@ -460,6 +463,7 @@ public static partial class Bridge
                 if (p == typeof(float)) return 6;
                 if (p.IsEnum) return 5;
                 if (IsIntegerType(p)) return FitsInteger(u, p) ? 4 : -1;
+                if (IsPointerSized(p)) return FitsPointer(u) ? 3 : -1;
                 return p.IsInstanceOfType(arg) ? 2 : -1;
             case JsTypedArray typed:
                 return TypedArrayScore(typed, p);
@@ -537,6 +541,31 @@ public static partial class Bridge
         TypeCode.UInt64 => v >= 0 && v < 18446744073709551616.0,
         _ => false,
     };
+
+    private static bool IsPointerSized(Type t) => t == typeof(IntPtr) || t == typeof(UIntPtr);
+
+    // An address, signed or not: a 32-bit process has IntPtrs above int.MaxValue, which read as negative.
+    private static bool FitsPointer(double v) => IntPtr.Size == 4
+        ? v >= int.MinValue && v <= uint.MaxValue
+        : v >= long.MinValue && v < 18446744073709551616.0;
+
+    private static bool FitsPointer(ulong v) => IntPtr.Size == 8 || v <= uint.MaxValue;
+
+    // IntPtr and UIntPtr results reach JS as numbers, so numbers come back as them.
+    private static object? ToPointer(object value, Type t)
+    {
+        long bits;
+        switch (value)
+        {
+            case int i: bits = i; break;
+            case long l when FitsPointer(l): bits = l; break;
+            case ulong u when FitsPointer(u): bits = unchecked((long)u); break;
+            case double d when Math.Floor(d) == d && FitsPointer(d): bits = d < 9223372036854775808.0 ? (long)d : unchecked((long)(ulong)d); break;
+            default: return null;
+        }
+        if (t == typeof(IntPtr)) return IntPtr.Size == 4 ? new IntPtr(unchecked((int)bits)) : new IntPtr(bits);
+        return IntPtr.Size == 4 ? new UIntPtr(unchecked((uint)bits)) : new UIntPtr(unchecked((ulong)bits));
+    }
 
     private static object?[] BuildArgsBin(object?[] binArgs, ParameterInfo[] parameters)
     {
@@ -663,6 +692,7 @@ public static partial class Bridge
             try { return Enum.ToObject(underlying, Convert.ToInt64(value)); }
             catch { return value; }
         }
+        if (IsPointerSized(underlying)) return ToPointer(value, underlying) ?? value;
         try { return Convert.ChangeType(value, underlying); }
         catch { return value; }
     }

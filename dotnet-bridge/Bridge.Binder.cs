@@ -220,7 +220,7 @@ public static partial class Bridge
             var outs = info.OmittedOuts.Select(i => built[i]);
             return DispatchResult.Collection((isVoid ? outs : new[] { result }.Concat(outs)).ToArray());
         }
-        return Box(result);
+        return method is ConstructorInfo ? BoxNew(result!) : Box(result);
     }
 
     private static MethodInfo? CloseGenericMethod(MethodInfo definition, string[] typeArgNames)
