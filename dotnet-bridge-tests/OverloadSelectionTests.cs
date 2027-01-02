@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Linq;
 using System.Text;
 using NativeScriptBridge;
 using Xunit;
@@ -26,6 +27,21 @@ public static class OverloadFixtures
     public static string Number(IntPtr value) => "IntPtr";
 
     public static string Unsigned(UIntPtr value) => value.ToString();
+
+    public static string Animal(Cat value) => "cat";
+    public static string Animal(Dog value) => "dog";
+}
+
+public class Cat { }
+public class Dog { }
+public class Car { }
+
+public class Basket
+{
+    public readonly string Holds;
+    public Basket(Cat cat) => Holds = "cat";
+    public Basket(Dog dog) => Holds = "dog";
+    internal Basket(Car car) => Holds = "car";
 }
 
 [Collection("Bridge")]
@@ -207,6 +223,31 @@ public sealed class OverloadSelectionTests : IDisposable
         Assert.Equal(Guid.Empty, New("System.Guid", _ => { }, 0));
         Assert.Equal(DayOfWeek.Sunday, New("System.DayOfWeek", _ => { }, 0));
     }
+
+    [Fact]
+    public void ObjectArgument_PicksTheOverloadOfItsClass()
+    {
+        var dog = New(typeof(Dog).FullName!, _ => { }, 0);
+        Assert.Equal("dog", Static(typeof(OverloadFixtures).FullName!, "Animal", Handle(dog!)).PrimitiveValue());
+        Assert.Equal("dog", ((Basket)New(typeof(Basket).FullName!, Handle(dog!), 1)!).Holds);
+    }
+
+    [Fact]
+    public void ObjectArgument_NoOverloadTakes_IsNamedInTheError()
+    {
+        var car = New(typeof(Car).FullName!, _ => { }, 0);
+        var method = Assert.Throws<MissingMethodException>(() => Static(typeof(OverloadFixtures).FullName!, "Animal", Handle(car!)));
+        Assert.Equal($"No public 'Animal' of {typeof(OverloadFixtures).FullName} takes a {typeof(Car).FullName} as argument 1", method.Message);
+        // Basket(Car) isn't public.
+        var constructor = Assert.Throws<MissingMethodException>(() => New(typeof(Basket).FullName!, Handle(car!), 1));
+        Assert.Equal($"No public constructor of {typeof(Basket).FullName} takes a {typeof(Car).FullName} as argument 1", constructor.Message);
+    }
+
+    private static PacketWriter Handle(object value) => w =>
+    {
+        w.WriteByte(0x06);
+        w.WriteI32(Bridge.s_handles.First(h => ReferenceEquals(h.Value, value)).Key);
+    };
 
     private static object? New(string type, PacketWriter args, int argCount)
     {

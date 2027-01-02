@@ -198,6 +198,7 @@ public static partial class Bridge
                 }
                 if (built is not null && ArgsFit(built, ctors.Parameters[best]))
                     return BoxNew(ctors.Ctors[best].Invoke(built));
+                ThrowIfNoneTakes(ctors.Parameters, args, $"constructor of {typeS.FullName}");
             }
             var entry = GetCachedCtor(typeS, args.Length);
             if (entry.Ctor is null || entry.Parameters.Length != args.Length)
@@ -282,6 +283,7 @@ public static partial class Bridge
                 if (!ArgsFit(built, ps)) continue;
                 return Box(overload.Invoke(target, built));
             }
+            overloads.ThrowIfNoneTakes(args, $"'{method}' of {type.FullName}");
         }
 
         var entry = GetCachedMethod(type, method, args.Length, flags);
@@ -354,6 +356,8 @@ public static partial class Bridge
         public DispatchEntry Entry(int index, Type type) => _entries[index] ??= BuildDispatchEntry(type, Methods[index]);
 
         public int Select(object?[] args) => SelectOverload(_parameters, args);
+
+        public void ThrowIfNoneTakes(object?[] args, string what) => Bridge.ThrowIfNoneTakes(_parameters, args, what);
     }
 
     // The public constructors of a type with a given parameter count.
@@ -389,6 +393,18 @@ public static partial class Bridge
             if (total > bestScore) { bestScore = total; best = m; }
         }
         return best;
+    }
+
+    // Without this, a .NET object no overload takes is tried with the first one, and the error is
+    // about a type the caller never used.
+    private static void ThrowIfNoneTakes(ParameterInfo[][] candidates, object?[] args, string what)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] is not HandleRef h || !s_handles.TryGetValue(h.Id, out var obj) || obj is null) continue;
+            if (candidates.Any(ps => ps[i].ParameterType.IsInstanceOfType(obj))) continue;
+            throw new MissingMethodException($"No public {what} takes a {obj.GetType().FullName} as argument {i + 1}");
+        }
     }
 
     // How well a bridged argument fits a parameter type: higher is better, -1 when it can't be
