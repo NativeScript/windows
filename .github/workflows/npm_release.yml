@@ -31,10 +31,10 @@ on:
         required: false
         default: ""
       rebuild_framework:
-        description: "Engine variants: rebuild the shared framework (tools + dotnet-bridge) from source instead of shipping the copies committed under template/framework. Tag releases always rebuild, as does the classic build."
+        description: "Engine variants: build the shared framework (tools + dotnet-bridge) from source. Without it they ship the copies committed under template/framework, which can be older. Tag releases and the classic build always do."
         type: boolean
         required: false
-        default: false
+        default: true
       skip_arm64:
         description: "Classic and napi: build x64-only, skipping the arm64 cross-compiles (the engine variants are x64-only regardless)."
         type: boolean
